@@ -4,6 +4,9 @@
 
 Drop in a video, pick a target size, hit **Compress** — the smaller file appears right next to the original. Encoding is handled by `ffmpeg`/`ffprobe`, bundled inside the app, so there is nothing for the end user to install.
 
+<img width="597" height="519" alt="image" src="https://github.com/user-attachments/assets/051f9265-f613-47cf-84f7-4009f326b370" />
+<img width="599" height="651" alt="image" src="https://github.com/user-attachments/assets/c7a90855-6cdc-4a15-abe6-a700d4f2320f" />
+
 ---
 
 ## Contents
