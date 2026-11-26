@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- Body of the icon -->
+    <linearGradient id="body" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6e6e73"/>
+      <stop offset="0.18" stop-color="#3a3a3f"/>
+      <stop offset="0.55" stop-color="#1c1c20"/>
+      <stop offset="1" stop-color="#0a0a0d"/>
+    </linearGradient>
+
+    <!-- Soft diagonal sheen across the glossy surface -->
+    <linearGradient id="sheen" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="0.45" stop-color="#ffffff" stop-opacity="0.03"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <radialGradient id="glow" cx="0.28" cy="0.18" r="0.75">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Brushed silver for the film strip and arrow -->
+    <linearGradient id="silver" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.42" stop-color="#e9e9ec"/>
+      <stop offset="0.72" stop-color="#c9c9cf"/>
+      <stop offset="1" stop-color="#f2f2f4"/>
+    </linearGradient>
+
+    <linearGradient id="arrow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d6d6da"/>
+    </linearGradient>
+
+    <filter id="shadow" x="-35%" y="-35%" width="170%" height="180%">
+      <feDropShadow dx="0" dy="16" stdDeviation="22" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+
+    <clipPath id="squircleClip">
+      <rect x="0" y="0" width="1024" height="1024" rx="228"/>
+    </clipPath>
+  </defs>
+
+  <!-- Dark glossy squircle, filling the icon canvas so there is no gap -->
+  <rect x="0" y="0" width="1024" height="1024" rx="228" fill="url(#body)"/>
+
+  <!-- Highlights, clipped to the squircle -->
+  <g clip-path="url(#squircleClip)">
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#sheen)"/>
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#glow)"/>
+    <path d="M -80 760 C 220 520, 520 520, 1100 210 L 1100 1100 L -80 1100 Z"
+          fill="#ffffff" opacity="0.035"/>
+  </g>
+
+  <!-- Film strip -->
+  <g filter="url(#shadow)">
+    <rect x="262" y="322" width="500" height="380" rx="44" fill="url(#silver)"/>
+
+    <!-- Film perforations -->
+    <g fill="#141417">
+      <rect x="292" y="366" width="56" height="56" rx="14"/>
+      <rect x="292" y="452" width="56" height="56" rx="14"/>
+      <rect x="292" y="538" width="56" height="56" rx="14"/>
+      <rect x="292" y="624" width="56" height="56" rx="14"/>
+
+      <rect x="676" y="366" width="56" height="56" rx="14"/>
+      <rect x="676" y="452" width="56" height="56" rx="14"/>
+      <rect x="676" y="538" width="56" height="56" rx="14"/>
+      <rect x="676" y="624" width="56" height="56" rx="14"/>
+    </g>
+
+    <!-- Dark frame window -->
+    <rect x="372" y="358" width="280" height="308" rx="26" fill="#121215"/>
+
+    <!-- Down arrow -->
+    <path d="M 483 424
+             L 541 424
+             Q 550 424 550 433
+             L 550 506
+             L 598 506
+             Q 612 506 603 518
+             L 523 606
+             Q 512 619 501 606
+             L 421 518
+             Q 412 506 426 506
+             L 474 506
+             L 474 433
+             Q 474 424 483 424 Z"
+          fill="url(#arrow)"/>
+  </g>
+</svg>
