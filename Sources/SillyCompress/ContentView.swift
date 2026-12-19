@@ -188,6 +188,13 @@ struct ContentView: View {
                 )
             )
             .disabled(vm.isWorking)
+
+            HStack(spacing: 5) {
+                Image(systemName: "rectangle.compress.vertical")
+                Text("Output \(vm.planText)")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .padding(14)
         .modifier(GlassCard(cornerRadius: 14))
@@ -278,6 +285,10 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+
+            Text("Encoded at \(result.plan.summary)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             HStack(spacing: 8) {
                 Button("Show in Finder") {

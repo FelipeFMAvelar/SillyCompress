@@ -22,7 +22,8 @@ Drop in a video, pick a target size, hit **Compress** — the smaller file appea
 ## Features
 
 - **Simple input** — drag and drop a video, or click to browse (`.movie` files).
-- **Size you choose** — a slider with 5 / 10 / 20 / 50 MB presets, always capped just below the original file size.
+- **Size you choose** — a slider with 10 / 16 / 25 / 50 MB presets, led by Discord's and WhatsApp's limits, always capped just below the original file size.
+- **A frame that fits the budget** — the picture steps down (1080p, 720p, 540p, …) and 60 fps becomes 30, because at these sizes those bits buy more than the pixels do. The frame you will get is shown before you press **Compress**.
 - **Two ways to encode**:
 
   | Mode | Encoder | Best for |
@@ -30,7 +31,7 @@ Drop in a video, pick a target size, hit **Compress** — the smaller file appea
   | **Fast** | `h264_videotoolbox` (Apple hardware media engine) | Speed — usually done in seconds |
   | **Quality** | Two-pass `libx264`, `slow` preset | Sharpness at the same file size |
 
-- **Live feedback** — progress bar, file details (size, duration, dimensions), and a result card showing how much smaller the file got.
+- **Live feedback** — progress bar, file details (size, duration, dimensions), and a result card showing how much smaller the file got and the frame it was encoded at.
 - **No clutter** — "Show in Finder" reveals the output; "New video" starts over. Problems show up as a clear error alert.
 
 ## Requirements
@@ -52,7 +53,7 @@ Outputs are named `<original>_silly_<N>MB.mp4` (`_hq` is added in Quality mode) 
 ## How it works
 
 ```text
-video → ffprobe (metadata) → bitrate budget → ffmpeg (encode) → size check → output MP4
+video → ffprobe (metadata) → bitrate budget → frame size → ffmpeg (encode) → size check → output MP4
 ```
 
 The UI stays thin: SwiftUI views handle interaction, while a view model runs the slow work off the main thread and publishes progress back to it.
@@ -62,11 +63,11 @@ The UI stays thin: SwiftUI views handle interaction, while a view model runs the
 | `App.swift` | `@main` entry point and window setup |
 | `ContentView.swift` | All SwiftUI views and glass styling — no storyboard |
 | `CompressViewModel.swift` | State (source, target, mode, progress, errors) and detached background tasks |
-| `VideoCompressor.swift` | `ffprobe`/`ffmpeg` wrapper and the full encoding pipeline |
+| `VideoCompressor.swift` | `ffprobe`/`ffmpeg` wrapper, the frame planner, and the full encoding pipeline |
 
 ### 1. Probe the source
 
-When a file loads, `ffprobe` reports duration, dimensions, and stream types as JSON. The app parses it with `JSONSerialization`, displays the details, and uses the duration to work out a bitrate budget.
+When a file loads, `ffprobe` reports duration, dimensions, frame rate, rotation, and stream types as JSON. The app parses it with `JSONSerialization`, displays the details, and uses them to work out a bitrate budget and a frame size. A phone's portrait clip is stored sideways with a rotation matrix, so the app plans the displayed shape and lets `ffmpeg` turn the frames back while decoding.
 
 ### 2. Compute the bitrate budget
 
@@ -74,28 +75,45 @@ With 1 MB treated as 1,000,000 bytes, the encoder works backwards from the reque
 
 ```text
 total bitrate  = (target bytes × 8) / duration in seconds
-audio bitrate  = min(128 kbps, 18% of total)    # only when audio exists
+audio bitrate  = 128 / 96 / 64 kbps by budget    # only when audio exists
+                 capped at 18% of the total
 video bitrate  = (total − audio) × safety factor
 ```
 
-The safety factor leaves room for container overhead: `0.90` in Fast mode, `0.965` in Quality mode. A floor of 80 kbps keeps tiny targets from collapsing.
+The safety factor leaves room for container overhead: `0.90` in Fast mode, `0.965` in Quality mode. A floor of 60 kbps keeps tiny targets from collapsing.
 
-### 3. Encode
+### 3. Fit the frame to the budget
 
-**Fast** uses `h264_videotoolbox` (High profile, `yuv420p`) plus AAC audio when present, and writes `+faststart` MP4s. Hardware average-bitrate encoding is imprecise, so after the first pass the app checks the output size: if it is over budget, it scales the bitrate by `0.88 × (target / actual)` and retries once. Still too big? You get an error rather than a misleading file.
+Bits per pixel — not bitrate alone — decide whether a picture looks clean. The app picks the largest frame the budget can carry at 0.08 bits per pixel in Quality mode (0.10 in Fast, whose hardware encoder is less efficient per bit), never upscaling and never going above 1080p:
+
+```text
+frame rate  = min(source frame rate, 30)
+pixels      = video bitrate / (frame rate × bits per pixel)
+short side  = 1080 → 720 → 540 → 480 → 360 → 240, the first that fits
+```
+
+A 10 MB target for a minute of 1080p is ~0.04 bits per pixel if every pixel is kept — blocky and smeared. Spent on a 480p frame instead, it is ~0.10, which is clean: the same budget buys a smaller picture rather than a broken one. The frame the current target can afford is shown under the slider, so a smaller output is never a surprise.
+
+### 4. Encode
+
+The chosen frame arrives as one filter chain: `scale=W:H:flags=lanczos` when the picture shrinks, and `fps=N` when the frame rate drops. Both modes write High-profile H.264, `yuv420p`, `+faststart` MP4s, and strip the source metadata (rotation included, since it is baked into the frames).
+
+**Fast** uses `h264_videotoolbox`. Hardware average-bitrate encoding is imprecise, so after each encode the app checks the output size: if it is over budget, it keeps the frame size and tries again with the video and audio bitrates trimmed by `0.95 × (target / actual)` (up to four attempts). Still too big? You get an error rather than a misleading file.
 
 **Quality** uses two-pass `libx264`:
 
-1. **Pass 1** — `medium` preset, no audio, output to `/dev/null`; analyzes the footage and writes a temporary pass log (mapped to 0–20% of the progress bar).
-2. **Pass 2** — `slow` preset, using that log to spend bits where they matter most (20–100% of the bar).
+1. **Pass 1** — `slow` preset, no audio, output to `/dev/null`; analyzes the footage and writes a temporary pass log (mapped to 0–20% of the progress bar).
+2. **Pass 2** — the same `slow` preset using that log, spending bits where they matter most (20–100% of the bar).
+
+Both passes have to run the same preset: a quicker analysis makes the second pass miss the target by more than 10%, which is how a "Quality" file ends up over budget and uglier than it should be. If the result still overshoots, the app trims the bitrate and tries again, same as in Fast mode.
 
 Temporary pass logs are removed via `defer`, even if encoding fails.
 
-### 4. Report progress and errors
+### 5. Report progress and errors
 
 Both modes pass `-progress pipe:1` to ffmpeg. The app reads `out_time_ms=` lines from stdout, divides by the known duration, and updates the progress bar. Stderr is discarded; failures are surfaced as `SillyError` cases — missing tool, probe failure, encode failure, or target unreachable — and shown in an alert.
 
-### 5. Bundle the tools
+### 6. Bundle the tools
 
 `Tools` looks for `ffmpeg` and `ffprobe` in `Contents/Frameworks/` of the app bundle first, falling back to Homebrew paths for development. `build.sh` assembles that bundle: it builds the Swift binary, generates the icon from `icon.svg` (`qlmanage` → `render_icon.swift` → `sips` → `iconutil`), copies the Homebrew binaries and all their dylibs into `Contents/Frameworks`, rewrites absolute install names to `@loader_path/...`, writes `Info.plist`, ad-hoc signs the app, and verifies the bundled ffmpeg runs. The result is self-contained and can be moved anywhere on an Apple Silicon Mac.
 

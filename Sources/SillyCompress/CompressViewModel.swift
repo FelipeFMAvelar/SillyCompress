@@ -9,18 +9,32 @@ final class CompressViewModel: ObservableObject {
         let duration: Double
         let width: Int
         let height: Int
+        let fps: Double
         let hasAudio: Bool
+
+        var spec: VideoCompressor.SourceSpec {
+            VideoCompressor.SourceSpec(
+                url: url,
+                sizeBytes: sizeBytes,
+                duration: duration,
+                width: width,
+                height: height,
+                fps: fps,
+                hasAudio: hasAudio
+            )
+        }
     }
 
     struct ResultInfo: Sendable {
         let url: URL
         let sizeBytes: Int64
         let reduction: Double
+        let plan: VideoCompressor.Plan
     }
 
     @Published var source: Source?
     @Published var result: ResultInfo?
-    @Published var targetMB: Double = 20
+    @Published var targetMB: Double = 10
     @Published var mode: QualityMode = .fast
     @Published var isWorking = false
     @Published var progress: Double = 0
@@ -38,8 +52,10 @@ final class CompressViewModel: ObservableObject {
         max(1, floor(originalMB - 0.5))
     }
 
+    /// Targets that fit the places these files go: Discord's 10 MB and
+    /// WhatsApp's 16 MB, with room to spare for larger uploads.
     var presets: [Int] {
-        let values = [5, 10, 20, 50].filter { Double($0) <= maxMB }
+        let values = [10, 16, 25, 50].filter { Double($0) <= maxMB }
         return values.isEmpty ? [max(1, Int(maxMB))] : values
     }
 
@@ -55,6 +71,18 @@ final class CompressViewModel: ObservableObject {
     var dimensionsText: String {
         guard let source, source.width > 0 else { return "video" }
         return "\(source.width) × \(source.height)"
+    }
+
+    /// The picture the current target can afford, shown before encoding so
+    /// nobody is surprised by a smaller frame.
+    var planText: String {
+        guard let source else { return "" }
+        let plan = VideoCompressor.make(
+            source: source.spec,
+            targetMB: targetMB,
+            mode: mode
+        )
+        return plan.summary
     }
 
     // MARK: Actions
@@ -75,9 +103,10 @@ final class CompressViewModel: ObservableObject {
                         duration: probe.duration,
                         width: probe.width,
                         height: probe.height,
+                        fps: probe.fps,
                         hasAudio: probe.hasAudio
                     )
-                    self.targetMB = min(20, max(1, self.maxMB))
+                    self.targetMB = min(10, max(1, self.maxMB))
                     self.status = ""
                 }
             } catch {
@@ -94,7 +123,7 @@ final class CompressViewModel: ObservableObject {
         result = nil
         progress = 0
         status = ""
-        targetMB = 20
+        targetMB = 10
     }
 
     func compress() {
@@ -110,29 +139,22 @@ final class CompressViewModel: ObservableObject {
 
         Task.detached {
             do {
-                let spec = VideoCompressor.SourceSpec(
-                    url: source.url,
-                    sizeBytes: source.sizeBytes,
-                    duration: source.duration,
-                    width: source.width,
-                    height: source.height,
-                    hasAudio: source.hasAudio
-                )
                 let output = try VideoCompressor.compress(
-                    source: spec,
+                    source: source.spec,
                     targetMB: target,
                     mode: selectedMode
                 ) { fraction in
                     Task { @MainActor in self.progress = fraction }
                 }
-                let finalSize = VideoCompressor.fileSize(output)
+                let finalSize = VideoCompressor.fileSize(output.url)
                 await MainActor.run {
                     self.result = ResultInfo(
-                        url: output,
+                        url: output.url,
                         sizeBytes: finalSize,
                         reduction: self.originalMB > 0
                             ? (1 - VideoCompressor.megabytes(finalSize) / self.originalMB) * 100
-                            : 0
+                            : 0,
+                        plan: output.plan
                     )
                     self.isWorking = false
                     self.status = ""
