@@ -177,14 +177,17 @@ struct ContentView: View {
                     .foregroundStyle(Color.accentColor)
             }
 
-            Slider(value: $vm.targetMB, in: 1...vm.maxMB, step: 1)
+            Slider(value: $vm.targetMB, in: 1...vm.maxSliderMB, step: 1)
                 .disabled(vm.isWorking)
 
             AnimatedSegmentedControl(
                 items: vm.presets.map { "\($0) MB" },
                 selection: Binding(
-                    get: { max(0, vm.presets.firstIndex(of: Int(vm.targetMB)) ?? 0) },
-                    set: { vm.targetMB = Double(vm.presets[$0]) }
+                    get: { vm.presets.firstIndex(of: Int(vm.targetMB)) },
+                    set: { index in
+                        guard let index else { return }
+                        vm.targetMB = Double(vm.presets[index])
+                    }
                 )
             )
             .disabled(vm.isWorking)
@@ -208,7 +211,10 @@ struct ContentView: View {
                 items: QualityMode.allCases.map(\.title),
                 selection: Binding(
                     get: { vm.mode == .fast ? 0 : 1 },
-                    set: { vm.mode = $0 == 0 ? .fast : .quality }
+                    set: { index in
+                        guard let index else { return }
+                        vm.mode = index == 0 ? .fast : .quality
+                    }
                 )
             )
             .disabled(vm.isWorking)
@@ -364,7 +370,7 @@ private enum AppLogo {
 
 private struct AnimatedSegmentedControl: View {
     let items: [String]
-    @Binding var selection: Int
+    @Binding var selection: Int?
     @Environment(\.isEnabled) private var isEnabled
 
     private let animation = Animation.spring(response: 0.28, dampingFraction: 0.82)
@@ -373,25 +379,27 @@ private struct AnimatedSegmentedControl: View {
         GeometryReader { geo in
             let count = max(items.count, 1)
             let segmentWidth = geo.size.width / CGFloat(count)
-            let index = min(max(selection, 0), count - 1)
+            let index = selection.map { min(max($0, 0), count - 1) }
 
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(Color.primary.opacity(0.08))
 
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(Color.accentColor.opacity(0.16))
-                    .glassEffect(
-                        .regular.tint(Color.accentColor.opacity(0.45)),
-                        in: .rect(cornerRadius: 7)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 7)
-                            .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
-                    }
-                    .frame(width: segmentWidth - 4, height: geo.size.height - 4)
-                    .offset(x: CGFloat(index) * segmentWidth + 2, y: 2)
-                    .animation(animation, value: index)
+                if let index {
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(Color.accentColor.opacity(0.16))
+                        .glassEffect(
+                            .regular.tint(Color.accentColor.opacity(0.45)),
+                            in: .rect(cornerRadius: 7)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 7)
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                        }
+                        .frame(width: segmentWidth - 4, height: geo.size.height - 4)
+                        .offset(x: CGFloat(index) * segmentWidth + 2, y: 2)
+                        .animation(animation, value: index)
+                }
 
                 HStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.offset) { position, item in

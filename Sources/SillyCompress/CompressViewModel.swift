@@ -52,11 +52,17 @@ final class CompressViewModel: ObservableObject {
         max(1, floor(originalMB - 0.5))
     }
 
-    /// Targets that fit the places these files go: Discord's 10 MB and
-    /// WhatsApp's 16 MB, with room to spare for larger uploads.
+    /// Targets that fit the places these files go: Discord's 20 MB and
+    /// WhatsApp's 16 MB, with room to spare for larger uploads. The 20 MB
+    /// preset is always offered since it is Discord's current limit.
     var presets: [Int] {
-        let values = [10, 16, 25, 50].filter { Double($0) <= maxMB }
-        return values.isEmpty ? [max(1, Int(maxMB))] : values
+        [10, 16, 20, 25, 50].filter { $0 == 20 || Double($0) <= maxMB }
+    }
+
+    /// The slider reaches the 20 MB preset even when the original is
+    /// smaller, so choosing Discord's limit always lands on a valid target.
+    var maxSliderMB: Double {
+        max(maxMB, 20)
     }
 
     var sizeText: String {

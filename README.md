@@ -22,7 +22,7 @@ Drop in a video, pick a target size, hit **Compress** — the smaller file appea
 ## Features
 
 - **Simple input** — drag and drop a video, or click to browse (`.movie` files).
-- **Size you choose** — a slider with 10 / 16 / 25 / 50 MB presets, led by Discord's and WhatsApp's limits, always capped just below the original file size.
+- **Size you choose** — a slider with 10 / 16 / 20 / 25 / 50 MB presets, led by Discord's 20 MB and WhatsApp's 16 MB limits, with 20 MB always available and the rest capped just below the original file size.
 - **A frame that fits the budget** — the picture steps down (1080p, 720p, 540p, …) and 60 fps becomes 30, because at these sizes those bits buy more than the pixels do. The frame you will get is shown before you press **Compress**.
 - **Two ways to encode**:
 
