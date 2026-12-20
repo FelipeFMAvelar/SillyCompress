@@ -115,7 +115,7 @@ Both modes pass `-progress pipe:1` to ffmpeg. The app reads `out_time_ms=` lines
 
 ### 6. Bundle the tools
 
-`Tools` looks for `ffmpeg` and `ffprobe` in `Contents/Frameworks/` of the app bundle first, falling back to Homebrew paths for development. `build.sh` assembles that bundle: it builds the Swift binary, generates the icon from `icon.svg` (`qlmanage` → `render_icon.swift` → `sips` → `iconutil`), copies the Homebrew binaries and all their dylibs into `Contents/Frameworks`, rewrites absolute install names to `@loader_path/...`, writes `Info.plist`, ad-hoc signs the app, and verifies the bundled ffmpeg runs. The result is self-contained and can be moved anywhere on an Apple Silicon Mac.
+`Tools` looks for `ffmpeg` and `ffprobe` in `Contents/Frameworks/` of the app bundle first, falling back to Homebrew paths for development. `build.sh` assembles that bundle: it builds the Swift binary, compiles the layered Icon Composer source in `AppIcon.icon` with `actool` (producing `Assets.car` with the default, dark, clear and tinted appearances plus a fallback `AppIcon.icns`), exports the flattened default appearance as `Logo.png` and `icon-source.png` with Icon Composer's `ictool`, copies the Homebrew binaries and all their dylibs into `Contents/Frameworks`, rewrites absolute install names to `@loader_path/...`, writes `Info.plist`, ad-hoc signs the app, and verifies the bundled ffmpeg runs. The result is self-contained and can be moved anywhere on an Apple Silicon Mac.
 
 ## Project structure
 
@@ -126,8 +126,8 @@ Sources/SillyCompress/
 ├── CompressViewModel.swift UI state and background tasks
 └── VideoCompressor.swift   ffprobe + ffmpeg encoding pipeline
 build.sh                    Builds the self-contained .app bundle
-render_icon.swift           Icon transparency helper
-icon.svg                    Source artwork for the app icon
+AppIcon.icon/               Layered Icon Composer app icon (light, dark, clear, tinted)
+icon.svg                     Flat preview of the icon artwork
 Package.swift               Swift package manifest (macOS 26, Swift 6.2)
 ```
 

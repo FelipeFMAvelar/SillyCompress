@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The compressed video frame. -->
+  <defs>
+    <linearGradient id="video" x1="0.06" y1="0.02" x2="0.94" y2="0.98">
+      <stop offset="0" stop-color="#4E4E57"/>
+      <stop offset="1" stop-color="#050506"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#video)"
+        d="M 396 346 H 628 C 681.02 346 724 388.98 724 442 V 582 C 724 635.02 681.02 678 628 678 H 396 C 342.98 678 300 635.02 300 582 V 442 C 300 388.98 342.98 346 396 346 Z"/>
+</svg>

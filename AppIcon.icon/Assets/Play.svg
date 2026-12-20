@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Play triangle with soft, rounded corners. -->
+  <path fill="#FFFFFF" stroke="#FFFFFF" stroke-width="50.32" stroke-linejoin="round"
+        d="M 477.08 446.88 L 477.08 577.12 L 580.68 512 Z"/>
+</svg>

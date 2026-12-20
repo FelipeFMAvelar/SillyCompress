@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The original frame: a graphite ring with the full-size video outline cut out. -->
+  <defs>
+    <linearGradient id="frame" x1="0.08" y1="0.02" x2="0.92" y2="0.98">
+      <stop offset="0" stop-color="#3A3A40"/>
+      <stop offset="1" stop-color="#0B0B0D"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#frame)" fill-rule="evenodd"
+        d="M 340 232 H 684 C 771.26 232 842 302.74 842 390 V 634 C 842 721.26 771.26 792 684 792 H 340 C 252.74 792 182 721.26 182 634 V 390 C 182 302.74 252.74 232 340 232 Z
+           M 327.4 316 H 696.6 C 730.51 316 758 343.49 758 377.4 V 646.6 C 758 680.51 730.51 708 696.6 708 H 327.4 C 293.49 708 266 680.51 266 646.6 V 377.4 C 266 343.49 293.49 316 327.4 316 Z"/>
+</svg>

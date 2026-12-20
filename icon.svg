@@ -1,92 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Flat preview of AppIcon.icon (default appearance). The app icon itself
+       is the layered Icon Composer bundle in AppIcon.icon/, which lets macOS
+       supply the mask, Liquid Glass effects and dark appearance. -->
   <defs>
-    <!-- Body of the icon -->
-    <linearGradient id="body" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#6e6e73"/>
-      <stop offset="0.18" stop-color="#3a3a3f"/>
-      <stop offset="0.55" stop-color="#1c1c20"/>
-      <stop offset="1" stop-color="#0a0a0d"/>
+    <linearGradient id="background" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F8F8FA"/>
+      <stop offset="1" stop-color="#E4E5EA"/>
     </linearGradient>
-
-    <!-- Soft diagonal sheen across the glossy surface -->
-    <linearGradient id="sheen" x1="0" y1="0" x2="0.85" y2="1">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.20"/>
-      <stop offset="0.45" stop-color="#ffffff" stop-opacity="0.03"/>
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    <linearGradient id="originalFrame" x1="0.08" y1="0.02" x2="0.92" y2="0.98">
+      <stop offset="0" stop-color="#3A3A40"/>
+      <stop offset="1" stop-color="#0B0B0D"/>
     </linearGradient>
-
-    <radialGradient id="glow" cx="0.28" cy="0.18" r="0.75">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Brushed silver for the film strip and arrow -->
-    <linearGradient id="silver" x1="0" y1="0" x2="0.2" y2="1">
-      <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="0.42" stop-color="#e9e9ec"/>
-      <stop offset="0.72" stop-color="#c9c9cf"/>
-      <stop offset="1" stop-color="#f2f2f4"/>
+    <linearGradient id="videoFrame" x1="0.06" y1="0.02" x2="0.94" y2="0.98">
+      <stop offset="0" stop-color="#4E4E57"/>
+      <stop offset="1" stop-color="#050506"/>
     </linearGradient>
-
-    <linearGradient id="arrow" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="1" stop-color="#d6d6da"/>
-    </linearGradient>
-
-    <filter id="shadow" x="-35%" y="-35%" width="170%" height="180%">
-      <feDropShadow dx="0" dy="16" stdDeviation="22" flood-color="#000000" flood-opacity="0.55"/>
-    </filter>
-
     <clipPath id="squircleClip">
       <rect x="0" y="0" width="1024" height="1024" rx="228"/>
     </clipPath>
   </defs>
 
-  <!-- Dark glossy squircle, filling the icon canvas so there is no gap -->
-  <rect x="0" y="0" width="1024" height="1024" rx="228" fill="url(#body)"/>
-
-  <!-- Highlights, clipped to the squircle -->
   <g clip-path="url(#squircleClip)">
-    <rect x="0" y="0" width="1024" height="1024" fill="url(#sheen)"/>
-    <rect x="0" y="0" width="1024" height="1024" fill="url(#glow)"/>
-    <path d="M -80 760 C 220 520, 520 520, 1100 210 L 1100 1100 L -80 1100 Z"
-          fill="#ffffff" opacity="0.035"/>
-  </g>
-
-  <!-- Film strip -->
-  <g filter="url(#shadow)">
-    <rect x="262" y="322" width="500" height="380" rx="44" fill="url(#silver)"/>
-
-    <!-- Film perforations -->
-    <g fill="#141417">
-      <rect x="292" y="366" width="56" height="56" rx="14"/>
-      <rect x="292" y="452" width="56" height="56" rx="14"/>
-      <rect x="292" y="538" width="56" height="56" rx="14"/>
-      <rect x="292" y="624" width="56" height="56" rx="14"/>
-
-      <rect x="676" y="366" width="56" height="56" rx="14"/>
-      <rect x="676" y="452" width="56" height="56" rx="14"/>
-      <rect x="676" y="538" width="56" height="56" rx="14"/>
-      <rect x="676" y="624" width="56" height="56" rx="14"/>
-    </g>
-
-    <!-- Dark frame window -->
-    <rect x="372" y="358" width="280" height="308" rx="26" fill="#121215"/>
-
-    <!-- Down arrow -->
-    <path d="M 483 424
-             L 541 424
-             Q 550 424 550 433
-             L 550 506
-             L 598 506
-             Q 612 506 603 518
-             L 523 606
-             Q 512 619 501 606
-             L 421 518
-             Q 412 506 426 506
-             L 474 506
-             L 474 433
-             Q 474 424 483 424 Z"
-          fill="url(#arrow)"/>
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#background)"/>
+    <path fill="url(#originalFrame)" fill-opacity="0.55" fill-rule="evenodd"
+          d="M 340 232 H 684 C 771.26 232 842 302.74 842 390 V 634 C 842 721.26 771.26 792 684 792 H 340 C 252.74 792 182 721.26 182 634 V 390 C 182 302.74 252.74 232 340 232 Z
+             M 327.4 316 H 696.6 C 730.51 316 758 343.49 758 377.4 V 646.6 C 758 680.51 730.51 708 696.6 708 H 327.4 C 293.49 708 266 680.51 266 646.6 V 377.4 C 266 343.49 293.49 316 327.4 316 Z"/>
+    <path fill="url(#videoFrame)"
+          d="M 396 346 H 628 C 681.02 346 724 388.98 724 442 V 582 C 724 635.02 681.02 678 628 678 H 396 C 342.98 678 300 635.02 300 582 V 442 C 300 388.98 342.98 346 396 346 Z"/>
+    <path fill="#FFFFFF" stroke="#FFFFFF" stroke-width="50.32" stroke-linejoin="round"
+          d="M 477.08 446.88 L 477.08 577.12 L 580.68 512 Z"/>
   </g>
 </svg>

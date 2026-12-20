@@ -16,27 +16,35 @@ mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources" "$FW"
 cp "$DIR/.build/release/SillyCompress" "$CONTENTS/MacOS/SillyCompress"
 chmod 755 "$CONTENTS/MacOS/SillyCompress"
 
-# Render the hand-written SVG into a PNG, then build a macOS .icns.
-# Everything is code-driven; no external image service or generator.
-echo "==> Generating app icon from icon.svg"
+# Compile the layered Icon Composer source into Assets.car (macOS 26+
+# appearance variants: default, dark, clear and tinted) plus a fallback
+# AppIcon.icns, then export the flattened default appearance as the PNG
+# used in the app header and README. Everything is code-driven; no
+# external image service or generator.
+echo "==> Compiling app icon from AppIcon.icon"
 ICON_TMP="$(mktemp -d)"
-qlmanage -r cache >/dev/null 2>&1 || true
-qlmanage -t -s 1024 -o "$ICON_TMP" "$DIR/icon.svg" >/dev/null 2>&1
-RAW_ICON="$ICON_TMP/icon.svg.png"
-ICON_SRC="$ICON_TMP/Logo.png"
-if [ -f "$RAW_ICON" ]; then
-  swift "$DIR/render_icon.swift" "$RAW_ICON" "$ICON_SRC"
-  cp "$ICON_SRC" "$DIR/icon-source.png"
-  cp "$ICON_SRC" "$CONTENTS/Resources/Logo.png"
-  ICONSET="$DIR/icon.iconset"
-  rm -rf "$ICONSET"
-  mkdir -p "$ICONSET"
-  for size in 16 32 64 128 256 512; do
-    double=$((size * 2))
-    sips -z "$size" "$size" "$ICON_SRC" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-    sips -z "$double" "$double" "$ICON_SRC" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
-  done
-  iconutil -c icns "$ICONSET" -o "$CONTENTS/Resources/AppIcon.icns"
+ICON_BUNDLE="$DIR/AppIcon.icon"
+xcrun --sdk macosx actool --compile "$ICON_TMP" --platform macosx \
+  --minimum-deployment-target 26.0 --app-icon AppIcon \
+  --output-partial-info-plist "$ICON_TMP/partial.plist" "$ICON_BUNDLE" >/dev/null
+if [ ! -f "$ICON_TMP/Assets.car" ] || [ ! -f "$ICON_TMP/AppIcon.icns" ]; then
+  echo "error: actool could not compile $ICON_BUNDLE" >&2
+  rm -rf "$ICON_TMP"
+  exit 1
+fi
+cp "$ICON_TMP/Assets.car" "$CONTENTS/Resources/Assets.car"
+cp "$ICON_TMP/AppIcon.icns" "$CONTENTS/Resources/AppIcon.icns"
+
+ICTOOL="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
+[ -x "$ICTOOL" ] || ICTOOL="/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool"
+if [ -x "$ICTOOL" ]; then
+  "$ICTOOL" "$ICON_BUNDLE" --export-image \
+    --output-file "$CONTENTS/Resources/Logo.png" \
+    --platform macOS --rendition Default \
+    --width 1024 --height 1024 --scale 1 >/dev/null
+  cp "$CONTENTS/Resources/Logo.png" "$DIR/icon-source.png"
+else
+  echo "warning: Icon Composer's ictool not found; skipping flat Logo.png export" >&2
 fi
 rm -rf "$ICON_TMP"
 
@@ -123,6 +131,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <string>1</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon.icns</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>
