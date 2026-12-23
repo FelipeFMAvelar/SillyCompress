@@ -82,13 +82,13 @@ jobs:
           set -o pipefail
           blood test 2>&1 | tee test-output.log
 
-      - name: Upload test log
+      - name: Annotate test failure
         if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-test-log
-          path: test-output.log
-          if-no-files-found: ignore
+        run: |
+          if [ -f test-output.log ]; then
+            msg="$(sed -e 's/%/%25/g' -e 's/\r//g' test-output.log | tail -n 120 | awk '{printf "%s%%0A", $0}')"
+            echo "::error title=blood test log::${msg}"
+          fi
 
       - name: Build
         env:
@@ -131,13 +131,13 @@ jobs:
           set -o pipefail
           blood test 2>&1 | tee test-output.log
 
-      - name: Upload test log
+      - name: Annotate test failure
         if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-test-log
-          path: test-output.log
-          if-no-files-found: ignore
+        run: |
+          if [ -f test-output.log ]; then
+            msg="$(sed -e 's/%/%25/g' -e 's/\r//g' test-output.log | tail -n 120 | awk '{printf "%s%%0A", $0}')"
+            echo "::error title=blood test log::${msg}"
+          fi
 
       - name: Build app bundle
         run: ./build.sh --out SillyCompress
