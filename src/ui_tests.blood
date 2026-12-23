@@ -1,0 +1,560 @@
+/// Headless UI tests for SillyCompress rendering and routing.
+namespace silly.ui_tests
+
+@derive(Copy, Eq, Show)
+priv enum Last {
+    None
+    Tick
+    ChooseFile
+    Clear
+    SetTarget
+    PickPreset
+    SetMode
+    Compress
+    Reveal
+    NewVideo
+    DismissError
+}
+
+priv struct TestApp {
+    state: silly.State = silly.State {}
+    last: Last = .None
+    hits: u64 = 0u64
+    target_value: f64 = 0.0
+    preset_value: u32 = 0u32
+    mode_value: silly.QualityMode = .Fast
+}
+
+priv fn test_draw(s: TestApp, mut v: ui.View<silly.Msg>) {
+    silly.draw(s.state, mut v)
+}
+
+priv fn test_on(mut s: TestApp, move msg: silly.Msg, move cmds: ui.Cmds<silly.Msg>) -> ui.Cmds<silly.Msg> {
+    s.hits += 1u64
+    match move msg {
+        .Tick => s.last = .Tick
+        .ChooseFile => s.last = .ChooseFile
+        .Clear => s.last = .Clear
+        .SetTarget(value) => {
+            s.last = .SetTarget
+            s.target_value = value
+        }
+        .PickPreset(preset) => {
+            s.last = .PickPreset
+            s.preset_value = preset
+        }
+        .SetMode(mode) => {
+            s.last = .SetMode
+            s.mode_value = mode
+        }
+        .Compress => s.last = .Compress
+        .Reveal => s.last = .Reveal
+        .NewVideo => s.last = .NewVideo
+        .DismissError => s.last = .DismissError
+    }
+    cmds
+}
+
+priv fn base_id() -> ui.Id {
+    ui.key("window").child("scroll").child("center_row").child("content")
+}
+
+priv fn has_node(w: ui.Scene<silly.Msg>, id: ui.Id) -> bool {
+    w.slab.v.decl.find(id) is .Some(_)
+}
+
+priv fn rect_of(w: ui.Scene<silly.Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(ix) = w.slab.v.decl.find(id) else {
+        assert false
+        return ui.Rect.zero()
+    }
+    w.slab.shown.presented[ix.to_u64()]
+}
+
+priv fn text_of(w: ui.Scene<silly.Msg>, id: ui.Id) -> str {
+    let .Some(ix) = w.slab.v.decl.find(id) else {
+        assert false
+        return ""
+    }
+    let n = ix.to_u64()
+    let at = w.slab.v.decl.text_at[n].to_u64()
+    let len = w.slab.v.decl.text_len[n].to_u64()
+    std.bytes.to_str(w.slab.v.decl.bytes[at..at + len]) ?? ""
+}
+
+priv fn click_at(mut w: ui.Scene<silly.Msg>, mut app: TestApp, x: f32, y: f32) {
+    w.input_with(mut app, .Move { x, y }, test_draw, test_on)
+    w.input_with(mut app, .Down { x, y }, test_draw, test_on)
+    w.input_with(mut app, .Up { x, y }, test_draw, test_on)
+}
+
+priv fn click_node(mut w: ui.Scene<silly.Msg>, mut app: TestApp, id: ui.Id) {
+    let r = rect_of(w, id)
+    click_at(mut w, mut app, r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn activate(mut w: ui.Scene<silly.Msg>, mut app: TestApp, id: ui.Id) {
+    w.input_with(mut app, .Activate { id }, test_draw, test_on)
+}
+
+priv fn reset(mut app: TestApp) {
+    app.last = .None
+    app.hits = 0u64
+}
+
+priv fn loaded_state() -> silly.State {
+    silly.State {
+        has_source: true
+        source_path: "/tmp/movies/holiday.mov"
+        source_name: "holiday.mov"
+        source_size: 52_000_000u64
+        duration_s: 84.0
+        width: 1920u32
+        height: 1080u32
+        fps: 30.0
+        has_audio: true
+        target_mb: 10.0
+        mode: .Fast
+    }
+}
+
+priv fn primary_mods() -> ui.Mods {
+    match silly.host_os() {
+        .MacOs => ui.Mods { cmd: true }
+        _ => ui.Mods { ctrl: true }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Idle / empty state
+// ---------------------------------------------------------------------------
+
+test "idle window renders header and drop zone, and routes ChooseFile" {
+    let app = TestApp { state: silly.State {} }
+    let w = ui.Scene.open<silly.Msg>(64, 680.0, 620.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, test_draw)
+
+    let base = base_id()
+    assert has_node(w, base.child("header"))
+    assert has_node(w, base.child("drop_zone"))
+    assert !has_node(w, base.child("file_card"))
+    assert !has_node(w, base.child("result_card"))
+    assert !has_node(w, ui.key("window").child("error_overlay"))
+
+    assert text_of(w, base.child("header").child("titles").child("title")) == "SillyCompress"
+    assert text_of(w, base.child("header").child("titles").child("subtitle")) == "Shrink videos without the fuss"
+    assert text_of(w, base.child("drop_zone").child("dz_text").child("dz_title")) == "Drop a video here"
+    assert text_of(w, base.child("drop_zone").child("dz_text").child("dz_subtitle")) == "or click to browse"
+    assert !has_node(w, base.child("drop_zone").child("dz_hint"))
+    assert !has_node(w, base.child("header").child("shortcut"))
+    let logo = base.child("header").child("logo")
+    assert has_node(w, logo)
+    assert has_node(w, logo.child("frame_layer").child("frame_outer"))
+    assert has_node(w, logo.child("video_layer").child("video_outer"))
+    assert has_node(w, logo.child("play"))
+    let lr = rect_of(w, logo)
+    assert lr.w == 38.0 && lr.h == 38.0
+
+    // The drop card spans the content width with the page gutter.
+    let dr = rect_of(w, base.child("drop_zone"))
+    assert dr.x == 22.0 && dr.w == 636.0 && dr.h == 200.0
+
+    let .Some(node) = w.a11y.node(base.child("drop_zone")) else {
+        assert false
+        return
+    }
+    assert node.role is .Button
+
+    click_node(mut w, mut app, base.child("drop_zone"))
+    assert app.hits == 1u64 && app.last is .ChooseFile
+
+    // Cmd/Ctrl+O picks another video from anywhere in the idle window.
+    reset(mut app)
+    w.input_with(mut app, .Key { key: .Char { ch: 111u32 }, mods: primary_mods() }, test_draw, test_on)
+    assert app.hits == 1u64 && app.last is .ChooseFile
+}
+
+// ---------------------------------------------------------------------------
+// Loaded source: file, size, mode, action
+// ---------------------------------------------------------------------------
+
+test "probing shows a disabled reading state in the drop zone" {
+    let state = silly.State { is_probing: true, status: "Reading video…" }
+    let app = TestApp { state }
+    let w = ui.Scene.open<silly.Msg>(64, 680.0, 620.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, test_draw)
+
+    let base = base_id()
+    let drop = base.child("drop_zone")
+    assert has_node(w, drop)
+    assert has_node(w, drop.child("dz_icon").child("spinner"))
+    assert text_of(w, drop.child("dz_text").child("dz_title")) == "Reading video…"
+    assert text_of(w, drop.child("dz_text").child("dz_subtitle")) == "Checking duration, size and frame rate"
+    assert !has_node(w, drop.child("dz_hint"))
+    let .Some(node) = w.a11y.node(drop) else {
+        assert false
+        return
+    }
+    assert (node.flags & ui.DISABLED) != 0u8
+
+    click_node(mut w, mut app, drop)
+    w.input_with(mut app, .Key { key: .Char { ch: 111u32 }, mods: primary_mods() }, test_draw, test_on)
+    assert app.hits == 0u64
+}
+
+test "probing with empty status falls back to the reading title" {
+    let state = silly.State { is_probing: true, status: "" }
+    let app = TestApp { state }
+    let w = ui.Scene.open<silly.Msg>(64, 680.0, 620.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, test_draw)
+    let drop = base_id().child("drop_zone")
+    assert text_of(w, drop.child("dz_text").child("dz_title")) == "Reading video…"
+    assert text_of(w, drop.child("dz_text").child("dz_subtitle")) == "Checking duration, size and frame rate"
+}
+
+test "loaded source shows file, size, mode, and action controls" {
+    let app = TestApp { state: loaded_state() }
+    let w = ui.Scene.open<silly.Msg>(128, 680.0, 620.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, test_draw)
+
+    let base = base_id()
+    assert !has_node(w, base.child("drop_zone"))
+    assert has_node(w, base.child("file_card"))
+    assert has_node(w, base.child("size_card"))
+    assert has_node(w, base.child("mode_card"))
+    assert has_node(w, base.child("compress_btn"))
+    assert !has_node(w, base.child("progress_card"))
+    assert !has_node(w, base.child("result_card"))
+
+    let file = base.child("file_card")
+    assert text_of(w, file.child("file_info").child("file_name")) == "holiday.mov"
+    assert text_of(w, file.child("file_info").child("file_meta")) == "52.0 MB  ·  1:24  ·  1920 × 1080"
+
+    let size = base.child("size_card")
+    assert text_of(w, size.child("target_header").child("label")) == "Target size"
+    assert text_of(w, size.child("target_header").child("value")) == "10 MB"
+    let expected_plan = silly.plan(app.state.source_spec(), 10.0, .Fast)
+    assert text_of(w, size.child("output_hint").child("output_text")) == "Output ${expected_plan.summary()}"
+
+    let mode = base.child("mode_card")
+    assert text_of(w, mode.child("mode_detail")) == "Hardware encode, done in seconds"
+    assert text_of(w, base.child("compress_btn").child("label")) == "Compress to 10 MB"
+
+    // All five presets fit the 52 MB source, and the current target is marked selected.
+    let presets = size.child("presets")
+    for label in ["10 MB", "16 MB", "20 MB", "25 MB", "50 MB"] {
+        assert has_node(w, presets.child("items").child(label))
+    }
+    let .Some(sel) = w.a11y.node(presets.child("items").child("10 MB")) else {
+        assert false
+        return
+    }
+    let .Some(unsel) = w.a11y.node(presets.child("items").child("16 MB")) else {
+        assert false
+        return
+    }
+    assert (sel.flags & ui.SELECTED) != 0u8
+    assert (unsel.flags & ui.SELECTED) == 0u8
+
+    let .Some(fast) = w.a11y.node(mode.child("mode_seg").child("items").child("Fast")) else {
+        assert false
+        return
+    }
+    let .Some(quality) = w.a11y.node(mode.child("mode_seg").child("items").child("Quality")) else {
+        assert false
+        return
+    }
+    assert (fast.flags & ui.SELECTED) != 0u8
+    assert (quality.flags & ui.SELECTED) == 0u8
+}
+
+test "loaded source controls route preset, mode, clear, compress, slider, and mode changes" {
+    let app = TestApp { state: loaded_state() }
+    let w = ui.Scene.open<silly.Msg>(128, 680.0, 620.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, test_draw)
+
+    let base = base_id()
+    let size = base.child("size_card")
+    let mode = base.child("mode_card")
+    let file = base.child("file_card")
+
+    activate(mut w, mut app, size.child("presets").child("items").child("16 MB"))
+    assert app.hits == 1u64 && app.last is .PickPreset && app.preset_value == 16u32
+
+    reset(mut app)
+    activate(mut w, mut app, mode.child("mode_seg").child("items").child("Quality"))
+    assert app.hits == 1u64 && app.last is .SetMode && app.mode_value is .Quality
+
+    reset(mut app)
+    activate(mut w, mut app, file.child("clear").child("action"))
+    assert app.hits == 1u64 && app.last is .Clear
+
+    reset(mut app)
+    click_node(mut w, mut app, base.child("compress_btn"))
+    assert app.hits == 1u64 && app.last is .Compress
+
+    // Focus the slider and step with the keyboard.
+    reset(mut app)
+    let slider_action = size.child("slider").child("action")
+    w.input_with(mut app, .Focus { id: slider_action }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, text, test_draw)
+    reset(mut app)
+    w.input_with(mut app, .Key { key: .Right, mods: ui.Mods {} }, test_draw, test_on)
+    assert app.hits == 1u64 && app.last is .SetTarget && app.target_value == 11.0
+
+    reset(mut app)
+    w.input_with(mut app, .Key { key: .End, mods: ui.Mods {} }, test_draw, test_on)
+    assert app.hits == 1u64 && app.last is .SetTarget && app.target_value == 51.0
+
+    reset(mut app)
+    w.input_with(mut app, .Key { key: .Left, mods: ui.Mods {} }, test_draw, test_on)
+    assert app.hits == 1u64 && app.last is .SetTarget && app.target_value == 9.0
+}
+
+test "source name falls back to the path basename and presets filter small files" {
+    let state = silly.State {
+        has_source: true
+        source_path: "/videos/clip.mp4"
+        source_name: ""
+        source_size: 4_500_000u64
+        duration_s: 12.0
+        width: 640u32
+        height: 360u32
+        fps: 24.0
+        target_mb: 2.0
+    }
+    let app = TestApp { state }
+    let w = ui.Scene.open<silly.Msg>(64, 680.0, 620.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, test_draw)
+
+    let base = base_id()
+    let file = base.child("file_card")
+    assert text_of(w, file.child("file_info").child("file_name")) == "clip.mp4"
+    assert text_of(w, file.child("file_info").child("file_meta")) == "4.5 MB  ·  0:12  ·  640 × 360"
+    assert text_of(w, base.child("size_card").child("target_header").child("value")) == "2 MB"
+    // Only the always-available 20 MB preset fits a small file.
+    let presets = base.child("size_card").child("presets")
+    assert has_node(w, presets.child("items").child("20 MB"))
+    assert !has_node(w, presets.child("items").child("10 MB"))
+    // Slider max still reaches the 20 MB preset.
+    let sr = rect_of(w, base.child("size_card").child("slider"))
+    assert sr.w == 608.0
+}
+
+// ---------------------------------------------------------------------------
+// Working state
+// ---------------------------------------------------------------------------
+
+test "working state shows progress, spinner, disabled controls, and ignores activation" {
+    let state = silly.State {
+        has_source: true
+        source_path: "/tmp/movies/holiday.mov"
+        source_name: "holiday.mov"
+        source_size: 52_000_000u64
+        duration_s: 84.0
+        width: 1920u32
+        height: 1080u32
+        fps: 30.0
+        has_audio: true
+        target_mb: 10.0
+        mode: .Fast
+        is_working: true
+        progress: 0.42
+        status: "Encoding quickly…"
+    }
+    let app = TestApp { state }
+    let w = ui.Scene.open<silly.Msg>(128, 680.0, 620.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, test_draw)
+
+    let base = base_id()
+    let progress = base.child("progress_card")
+    assert has_node(w, progress)
+    assert text_of(w, progress.child("progress_head").child("status")) == "Encoding quickly…"
+    assert text_of(w, progress.child("progress_head").child("percent")) == "42%"
+    let fill = rect_of(w, progress.child("progress_bar").child("fill"))
+    assert fill.w > 250.0 && fill.w < 260.0
+    assert has_node(w, base.child("compress_btn").child("spinner"))
+    assert text_of(w, base.child("compress_btn").child("label")) == "Squishing…"
+    assert !has_node(w, base.child("result_card"))
+
+    // Disabled controls carry DISABLED and do not route anything.
+    let size = base.child("size_card")
+    let mode = base.child("mode_card")
+    let file = base.child("file_card")
+    let .Some(btn) = w.a11y.node(base.child("compress_btn")) else {
+        assert false
+        return
+    }
+    assert (btn.flags & ui.DISABLED) != 0u8
+    let .Some(clear) = w.a11y.node(file.child("clear")) else {
+        assert false
+        return
+    }
+    assert (clear.flags & ui.DISABLED) != 0u8
+    let .Some(preset) = w.a11y.node(size.child("presets").child("items").child("16 MB")) else {
+        assert false
+        return
+    }
+    assert (preset.flags & ui.DISABLED) != 0u8
+    let .Some(mode_item) = w.a11y.node(mode.child("mode_seg").child("items").child("Quality")) else {
+        assert false
+        return
+    }
+    assert (mode_item.flags & ui.DISABLED) != 0u8
+    let .Some(slider_action) = w.a11y.node(size.child("slider").child("action")) else {
+        assert false
+        return
+    }
+    assert (slider_action.flags & ui.DISABLED) != 0u8
+
+    click_node(mut w, mut app, base.child("compress_btn"))
+    activate(mut w, mut app, size.child("presets").child("items").child("16 MB"))
+    activate(mut w, mut app, mode.child("mode_seg").child("items").child("Quality"))
+    activate(mut w, mut app, file.child("clear"))
+    activate(mut w, mut app, size.child("slider").child("action"))
+    assert app.hits == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Result state
+// ---------------------------------------------------------------------------
+
+test "result card shows summary and routes Reveal and NewVideo" {
+    let plan = silly.Plan {
+        width: 1280u32
+        height: 720u32
+        fps: 30.0
+        video_bitrate: 1_200_000u64
+        audio_bitrate: 96_000u64
+    }
+    let state = silly.State {
+        has_source: true
+        source_path: "/tmp/movies/holiday.mov"
+        source_name: "holiday.mov"
+        source_size: 52_000_000u64
+        duration_s: 84.0
+        width: 1920u32
+        height: 1080u32
+        fps: 30.0
+        has_audio: true
+        target_mb: 10.0
+        mode: .Fast
+        has_result: true
+        result_path: "/tmp/movies/holiday_silly_10MB.mp4"
+        result_name: "holiday_silly_10MB.mp4"
+        result_size: 9_800_000u64
+        reduction: 81.2
+        result_plan: plan
+    }
+    let app = TestApp { state }
+    let w = ui.Scene.open<silly.Msg>(128, 680.0, 780.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, test_draw)
+
+    let base = base_id()
+    let result = base.child("result_card")
+    assert has_node(w, result)
+    assert has_node(w, base.child("progress_card")) == false
+    assert text_of(w, result.child("done_row").child("done_title")) == "Done"
+    let size_row = result.child("result_size_row")
+    assert text_of(w, size_row.child("result_size")) == "9.8 MB"
+    assert text_of(w, size_row.child("result_reduction")) == "−81% smaller"
+    assert text_of(w, result.child("result_name")) == "holiday_silly_10MB.mp4"
+    assert text_of(w, result.child("encoded_at")) == "Encoded at 1280 × 720 · 30 fps"
+    assert text_of(w, result.child("result_actions").child("reveal_btn")) == "Show in Folder"
+    assert text_of(w, result.child("result_actions").child("new_btn")) == "New video"
+
+    activate(mut w, mut app, result.child("result_actions").child("reveal_btn"))
+    assert app.hits == 1u64 && app.last is .Reveal
+    reset(mut app)
+    activate(mut w, mut app, result.child("result_actions").child("new_btn"))
+    assert app.hits == 1u64 && app.last is .NewVideo
+}
+
+// ---------------------------------------------------------------------------
+// Error overlay
+// ---------------------------------------------------------------------------
+
+test "error overlay shows the message, blocks underlying controls, and routes DismissError" {
+    let state = silly.State {
+        has_source: true
+        source_path: "/tmp/movies/holiday.mov"
+        source_name: "holiday.mov"
+        source_size: 52_000_000u64
+        duration_s: 84.0
+        width: 1920u32
+        height: 1080u32
+        fps: 30.0
+        target_mb: 10.0
+        mode: .Fast
+        show_error: true
+        error_message: "Encoding failed: encoder exited with status 1"
+    }
+    let app = TestApp { state }
+    let w = ui.Scene.open<silly.Msg>(128, 680.0, 620.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, test_draw)
+
+    let overlay = ui.key("window").child("error_overlay")
+    let card = overlay.child("error_card")
+    let ok = card.child("error_actions").child("ok_btn")
+    assert has_node(w, overlay)
+    assert has_node(w, card)
+    assert text_of(w, card.child("error_head").child("error_title")) == "Something went wrong"
+    assert text_of(w, card.child("error_message")) == "Encoding failed: encoder exited with status 1"
+    assert text_of(w, ok) == "OK"
+
+    // The modal backdrop blocks the compress button underneath.
+    let base = base_id()
+    click_node(mut w, mut app, base.child("compress_btn"))
+    click_node(mut w, mut app, base.child("size_card").child("presets").child("items").child("16 MB"))
+    assert app.hits == 0u64
+
+    activate(mut w, mut app, ok)
+    assert app.hits == 1u64 && app.last is .DismissError
+}
+
+test "error overlay also blocks the empty-state drop zone and Esc dismisses" {
+    let state = silly.State {
+        show_error: true
+        error_message: "Couldn't read that video: invalid data"
+    }
+    let app = TestApp { state }
+    let w = ui.Scene.open<silly.Msg>(64, 680.0, 620.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, test_draw)
+
+    let base = base_id()
+    click_node(mut w, mut app, base.child("drop_zone"))
+    assert app.hits == 0u64
+
+    w.input_with(mut app, .Key { key: .Escape, mods: ui.Mods {} }, test_draw, test_on)
+    assert app.hits == 1u64 && app.last is .DismissError
+}

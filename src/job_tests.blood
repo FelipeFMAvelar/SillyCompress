@@ -1,0 +1,255 @@
+/// Unit and live tests for the worker job pipeline.
+namespace silly.job_tests
+
+fn approx(a: f64, b: f64, eps: f64) -> bool {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        false
+    } else {
+        std.f64.abs(a - b) <= eps
+    }
+}
+
+fn spec_for(path: str, size_bytes: u64, probe: silly.ProbeResult) -> silly.SourceSpec {
+    silly.SourceSpec {
+        path: path.clone(),
+        size_bytes,
+        duration_s: probe.duration_s,
+        width: probe.width,
+        height: probe.height,
+        fps: probe.fps,
+        has_audio: probe.has_audio,
+    }
+}
+
+fn await_probe(updates: std.sync.Channel<silly.Update>) -> (Option<silly.ProbeResult>, u64, str) {
+    let probe: Option<silly.ProbeResult> = .None
+    let size: u64 = 0u64
+    let message: str = ""
+    let waiting: bool = true
+    let polls: u64 = 0u64
+    while waiting && polls < 20u64 {
+        polls += 1u64
+        match updates.recv_timeout(5_000_000_000u64) {
+            .Ok(silly.Update.ProbeDone { probe: p, size_bytes }) => {
+                probe = .Some(p)
+                size = size_bytes
+                waiting = false
+            },
+            .Ok(silly.Update.ProbeFailed { message: m }) => {
+                message = m
+                waiting = false
+            },
+            .Ok(_) => {},
+            .Err(_) => {
+                waiting = false
+            },
+        }
+    }
+    (probe, size, message)
+}
+
+fn await_encode(updates: std.sync.Channel<silly.Update>) -> (Option<silly.CompressResult>, str, u32, bool, bool) {
+    let result: Option<silly.CompressResult> = .None
+    let message: str = ""
+    let started: u32 = 0u32
+    let saw_progress: bool = false
+    let healthy: bool = true
+    let waiting: bool = true
+    let polls: u64 = 0u64
+    while waiting && polls < 300u64 {
+        polls += 1u64
+        match updates.recv_timeout(10_000_000_000u64) {
+            .Ok(silly.Update.EncodeStarted { attempt, status }) => {
+                started += 1u32
+                // A fast hardware failure can retry once with software x264 on
+                // the same attempt number before reporting the result.
+                if attempt > 3u32 {
+                    healthy = false
+                }
+                if status.len() == 0u64 {
+                    healthy = false
+                }
+            },
+            .Ok(silly.Update.Progress { fraction }) => {
+                if fraction < -0.0001 || fraction > 1.0001 {
+                    healthy = false
+                }
+                saw_progress = true
+            },
+            .Ok(silly.Update.EncodeDone { result: r }) => {
+                result = .Some(r)
+                waiting = false
+            },
+            .Ok(silly.Update.EncodeFailed { message: m }) => {
+                message = m
+                waiting = false
+            },
+            .Ok(silly.Update.CompressCancelled) => {
+                message = "cancelled"
+                waiting = false
+            },
+            .Ok(_) => {},
+            .Err(_) => {
+                waiting = false
+            },
+        }
+    }
+    (result, message, started, saw_progress, healthy)
+}
+
+fn await_cancelled(updates: std.sync.Channel<silly.Update>) -> bool {
+    let cancelled: bool = false
+    let waiting: bool = true
+    let polls: u64 = 0u64
+    while waiting && polls < 20u64 {
+        polls += 1u64
+        match updates.recv_timeout(5_000_000_000u64) {
+            .Ok(silly.Update.CompressCancelled) => {
+                cancelled = true
+                waiting = false
+            },
+            .Ok(silly.Update.EncodeDone { .. }) => {
+                waiting = false
+            },
+            .Ok(silly.Update.EncodeFailed { .. }) => {
+                waiting = false
+            },
+            .Ok(_) => {},
+            .Err(_) => {
+                waiting = false
+            },
+        }
+    }
+    cancelled
+}
+
+test "worker handles probe, fast encode, quality encode, cancellation, and stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.which("ffmpeg", .BinaryOnly) is .None { return }
+        if std.sys.which("ffprobe", .BinaryOnly) is .None { return }
+
+        let tmp = std.r#test.TempDir.with_prefix("silly-job")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let sample: str = "${dir}/sample.mp4"
+        let ffmpeg: str = std.sys.which("ffmpeg", .BinaryOnly) ?? ""
+
+        let make_cmd: std.sys.Command = std.sys.command(ffmpeg)
+        for a in [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-c:a", "aac", "-shortest", sample.clone(),
+        ] {
+            std.sys.arg(mut make_cmd, a)
+        }
+        let made = std.sys.Process.run_status(make_cmd)?
+        assert made.status is .Code { code: 0u8 }
+
+        let cmds: std.sync.Channel<silly.Cmd> = std.sync.Channel.unbounded<silly.Cmd>()
+        let updates: std.sync.Channel<silly.Update> = std.sync.Channel.unbounded<silly.Update>()
+        let stopping = std.sync.Atomic.new<bool>(false)
+        let env_seed: std.sync.Channel<std.sys.EnvMap> = std.sync.Channel.new<std.sys.EnvMap>(1u64)
+        let _ = env_seed.try_send(std.sys.Env.snapshot())
+
+        scope {
+            let job = fork {
+                let layer: Option<std.sys.EnvMap> = match move env_seed.try_recv() {
+                    .Ok(m) => .Some(m),
+                    .Err(_) => .None,
+                }
+                match move layer {
+                    .Some(m) => provide { std.sys.Env.Fixed(move m) } {
+                        silly.run_worker(cmds, updates, stopping)
+                    },
+                    .None => provide { std.sys.Env.Empty } {
+                        silly.run_worker(cmds, updates, stopping)
+                    },
+                }
+            }
+
+            // A missing file reports a readable probe failure.
+            let _ = cmds.try_send(silly.Cmd.Probe { path: "${dir}/missing.mp4" })
+            let (missing_probe, _missing_size, missing_message) = await_probe(updates)
+            assert missing_probe is .None
+            assert missing_message.len() > 0u64
+
+            // Probe the real synthetic clip.
+            let _ = cmds.try_send(silly.Cmd.Probe { path: sample.clone() })
+            let (probe_opt, probe_size, probe_message) = await_probe(updates)
+            assert probe_message == ""
+            assert probe_size > 0u64
+
+            match probe_opt {
+                .Some(probe) => {
+                    assert approx(probe.duration_s, 1.0, 0.25)
+                    assert probe.width == 320u32 && probe.height == 240u32
+                    assert probe.has_audio
+
+                    // Fast mode end to end.
+                    let _ = cmds.try_send(silly.Cmd.Compress {
+                        source: spec_for(sample.clone(), probe_size, probe),
+                        target_mb: 1.0,
+                        mode: .Fast,
+                    })
+                    let (fast_opt, fast_error, fast_started, fast_progress, fast_healthy) = await_encode(updates)
+                    assert fast_error == ""
+                    assert fast_started >= 1u32 && fast_progress && fast_healthy
+                    match fast_opt {
+                        .Some(result) => {
+                            assert result.path.ends_with("sample_silly_1MB.mp4")
+                            assert result.size_bytes > 0u64 && result.size_bytes <= 1_000_000u64
+                            assert (std.sys.Fs.exists(result.path) ?? false)
+                            assert result.plan.width > 0u32 && result.plan.height > 0u32
+                            let expected_reduction: f64 = (1.0 - silly.megabytes(result.size_bytes) / silly.megabytes(probe_size)) * 100.0
+                            assert approx(result.reduction, expected_reduction, 0.001)
+                            assert !(std.sys.Fs.exists("${result.path}.silly-tmp.mp4") ?? true)
+                        },
+                        .None => assert false,
+                    }
+
+                    // Quality mode two-pass end to end, including pass-log cleanup.
+                    let _ = cmds.try_send(silly.Cmd.Compress {
+                        source: spec_for(sample.clone(), probe_size, probe),
+                        target_mb: 1.0,
+                        mode: .Quality,
+                    })
+                    let (quality_opt, quality_error, quality_started, quality_progress, quality_healthy) = await_encode(updates)
+                    assert quality_error == ""
+                    assert quality_started >= 1u32 && quality_progress && quality_healthy
+                    match quality_opt {
+                        .Some(result) => {
+                            assert result.path.ends_with("sample_silly_1MB_hq.mp4")
+                            assert result.size_bytes > 0u64 && result.size_bytes <= 1_000_000u64
+                            assert (std.sys.Fs.exists(result.path) ?? false)
+                            let base: str = silly.pass_log_base("${result.path}.silly-tmp.mp4")
+                            for log_path in silly.pass_log_paths(base) {
+                                assert !(std.sys.Fs.exists(log_path) ?? true)
+                            }
+                        },
+                        .None => assert false,
+                    }
+
+                    // Pre-set stop flag cancels before encoding starts.
+                    stopping.store(true, .Relaxed)
+                    let _ = cmds.try_send(silly.Cmd.Compress {
+                        source: spec_for(sample.clone(), probe_size, probe),
+                        target_mb: 1.0,
+                        mode: .Fast,
+                    })
+                    assert await_cancelled(updates)
+                    stopping.store(false, .Relaxed)
+                },
+                .None => assert false,
+            }
+
+            let _ = cmds.try_send(silly.Cmd.Stop)
+            let _ = std.tasks.Task.join_ok(move job)
+        }
+        std.sync.Channel.release<silly.Cmd>(move cmds)
+        std.sync.Channel.release<silly.Update>(move updates)
+        std.sync.Channel.release<std.sys.EnvMap>(move env_seed)
+    }
+}

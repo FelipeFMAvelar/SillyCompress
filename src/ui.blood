@@ -1,0 +1,1079 @@
+/// Cross-platform monochrome dark UI for SillyCompress.
+///
+/// `draw` renders the whole window from a read-only `State` snapshot; every
+/// control routes a `Msg` back to the app shell.
+namespace silly
+
+// ---------------------------------------------------------------------------
+// Palette (strictly neutral grays)
+// ---------------------------------------------------------------------------
+
+priv const C_BG_TOP: u32 = 0x232323
+priv const C_BG_BOTTOM: u32 = 0x151515
+priv const C_CARD: u32 = 0x2c2c2c
+priv const C_CARD_HOVER: u32 = 0x353535
+priv const C_CARD_PRESSED: u32 = 0x282828
+priv const C_TRACK: u32 = 0x262626
+priv const C_TEXT: u32 = 0xf2f2f2
+priv const C_TEXT_DIM: u32 = 0xd0d0d0
+priv const C_SUBTLE: u32 = 0xb8b8b8
+priv const C_MUTED: u32 = 0xa3a3a3
+priv const C_FAINT: u32 = 0x7f7f7f
+priv const C_ICON: u32 = 0xb0b0b0
+priv const C_FILM: u32 = 0x9a9a9a
+priv const C_PRIMARY: u32 = 0x8f8f8f
+priv const C_PRIMARY_HOVER: u32 = 0xa4a4a4
+priv const C_PRIMARY_PRESSED: u32 = 0x767676
+priv const C_PRIMARY_DISABLED: u32 = 0x6e6e6e
+priv const C_SLIDER_TRACK: u32 = 0x4f4f4f
+priv const C_SLIDER_FILL: u32 = 0xbdbdbd
+priv const C_THUMB: u32 = 0xf5f5f5
+priv const C_PILL: u32 = 0x5c5c5c
+priv const C_PROGRESS_TRACK: u32 = 0x4d4d4d
+priv const C_PROGRESS_FILL: u32 = 0xe6e6e6
+priv const TAU: f32 = 6.2831855
+
+/// Static preset labels keep per-frame draws allocation-free for the common set.
+priv fn preset_label(mb: u32) -> str {
+    match mb {
+        10 => "10 MB"
+        16 => "16 MB"
+        20 => "20 MB"
+        25 => "25 MB"
+        50 => "50 MB"
+        _ => "${mb} MB"
+    }
+}
+
+priv fn ui_rgb(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv fn ui_rgba(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+priv fn ui_white(a: f32) -> ui.Color { ui.Color.from_rgb(0xffffffu32, a) }
+
+// ---------------------------------------------------------------------------
+// Shared style helpers
+// ---------------------------------------------------------------------------
+
+/// Standard dark neutral card: rounded, hairline rim, and a soft drop shadow.
+priv fn ui_card_style(mut v: ui.View<Msg>, pad: f32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui_rgb(C_CARD))
+        border_w: 1.0
+        border: .Some(ui_rgba(0xffffff, 0.10))
+        radius
+        pad: ui.Insets.all(pad)
+        shadow_blur: 16.0
+        shadow_dy: 5.0
+        shadow_alpha: 0.25
+    })
+}
+
+priv fn ui_text_style(mut v: ui.View<Msg>, pt: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(pt, face)
+        color: .Some(color)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Small canvas icons (static painters: no per-frame allocations)
+// ---------------------------------------------------------------------------
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+priv fn icon_stroke(w: f32, rgb: u32, alpha: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: w, ink: ui_rgba(rgb, alpha), caps: ui.CAP_ROUND }
+}
+
+/// SF Symbol `folder.badge.plus` in a 60 x 48 box.
+priv fn paint_folder_plus(mut c: ui.canvas.Ctx) {
+    let st = icon_stroke(2.6, C_ICON, 1.0)
+    c.line(pt(4.0, 39.0), pt(4.0, 18.0), st)
+    c.quad_bezier(pt(4.0, 18.0), pt(4.0, 13.5), pt(8.5, 13.5), st)
+    c.line(pt(8.5, 13.5), pt(15.0, 13.5), st)
+    c.quad_bezier(pt(15.0, 13.5), pt(19.0, 13.5), pt(22.0, 18.0), st)
+    c.line(pt(22.0, 18.0), pt(34.0, 18.0), st)
+    c.quad_bezier(pt(34.0, 18.0), pt(38.0, 18.0), pt(38.0, 22.0), st)
+    c.line(pt(38.0, 22.0), pt(38.0, 39.0), st)
+    c.quad_bezier(pt(38.0, 39.0), pt(38.0, 43.0), pt(34.0, 43.0), st)
+    c.line(pt(34.0, 43.0), pt(8.0, 43.0), st)
+    c.quad_bezier(pt(8.0, 43.0), pt(4.0, 43.0), pt(4.0, 39.0), st)
+
+    let bx: f32 = 47.0
+    let by: f32 = 15.0
+    c.arc(pt(bx, by), 8.5, 0.0, TAU, st)
+    c.line(pt(bx - 4.0, by), pt(bx + 4.0, by), st)
+    c.line(pt(bx, by - 4.0), pt(bx, by + 4.0), st)
+}
+
+/// Film strip outline in a 30 x 26 box.
+priv fn paint_film_icon(mut c: ui.canvas.Ctx) {
+    let st = icon_stroke(1.8, C_FILM, 1.0)
+    c.line(pt(6.5, 4.0), pt(23.5, 4.0), st)
+    c.quad_bezier(pt(23.5, 4.0), pt(27.0, 4.0), pt(27.0, 7.5), st)
+    c.line(pt(27.0, 7.5), pt(27.0, 18.5), st)
+    c.quad_bezier(pt(27.0, 18.5), pt(27.0, 22.0), pt(23.5, 22.0), st)
+    c.line(pt(23.5, 22.0), pt(6.5, 22.0), st)
+    c.quad_bezier(pt(6.5, 22.0), pt(3.0, 22.0), pt(3.0, 18.5), st)
+    c.line(pt(3.0, 18.5), pt(3.0, 7.5), st)
+    c.quad_bezier(pt(3.0, 7.5), pt(3.0, 4.0), pt(6.5, 4.0), st)
+    let rail = icon_stroke(1.5, C_FILM, 1.0)
+    c.line(pt(9.5, 5.0), pt(9.5, 21.0), rail)
+    c.line(pt(20.5, 5.0), pt(20.5, 21.0), rail)
+    c.line(pt(9.5, 13.0), pt(20.5, 13.0), icon_stroke(1.3, C_FILM, 0.8))
+}
+
+/// Circle with a down arrow in an 18 x 18 box.
+priv fn paint_circle_arrow_down(mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.6, ink: ui_white(0.98), caps: ui.CAP_ROUND }
+    c.arc(pt(9.0, 9.0), 7.2, 0.0, TAU, st)
+    c.line(pt(9.0, 5.4), pt(9.0, 12.4), st)
+    c.line(pt(5.8, 9.4), pt(9.0, 12.6), st)
+    c.line(pt(12.2, 9.4), pt(9.0, 12.6), st)
+}
+
+/// Small compress arrow-to-line glyph in a 14 x 14 box.
+priv fn paint_compress_icon(mut c: ui.canvas.Ctx) {
+    let st = icon_stroke(1.5, C_FILM, 1.0)
+    c.line(pt(7.0, 1.8), pt(7.0, 8.8), st)
+    c.line(pt(4.2, 6.2), pt(7.0, 9.0), st)
+    c.line(pt(9.8, 6.2), pt(7.0, 9.0), st)
+    c.line(pt(2.6, 12.0), pt(11.4, 12.0), st)
+}
+
+/// Checkmark in a ring, 24 x 24 box.
+priv fn paint_check_badge(mut c: ui.canvas.Ctx) {
+    let ring = icon_stroke(1.7, 0xbdbdbd, 1.0)
+    c.arc(pt(12.0, 12.0), 9.8, 0.0, TAU, ring)
+    let check = ui.canvas.StrokeStyle { width: 1.9, ink: ui_rgb(C_TEXT), caps: ui.CAP_ROUND }
+    c.line(pt(7.6, 12.4), pt(10.6, 15.4), check)
+    c.line(pt(10.6, 15.4), pt(16.4, 8.8), check)
+}
+
+/// White play triangle from the app icon (38 pt tile coordinates), with the
+/// icon.svg stroke width scaled down to preserve its rounded joins.
+priv fn paint_logo_play(mut c: ui.canvas.Ctx) {
+    let a = pt(17.704, 16.583)
+    let b = pt(17.704, 21.417)
+    let d = pt(21.549, 19.0)
+    let ink = ui_white(1.0)
+    c.tri_solid(a, b, d, ink, 0u32)
+    let st = ui.canvas.StrokeStyle { width: 1.867, ink, caps: ui.CAP_ROUND }
+    c.line(a, b, st)
+    c.line(b, d, st)
+    c.line(d, a, st)
+}
+
+/// Subtle dotted ruler beneath the slider.
+priv fn paint_tick_ruler(width: f32, mut c: ui.canvas.Ctx) {
+    let span: f32 = width - 8.0
+    if !(span > 8.0) { return }
+    let spacing: f32 = 5.5
+    let n: u64 = (span / spacing).to_u64() + 1u64
+    if n < 2u64 { return }
+    let denom: f32 = (n - 1u64).to_f32()
+    let st = ui.canvas.StrokeStyle {
+        width: 1.4
+        ink: ui_white(0.20)
+        caps: ui.CAP_ROUND
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let x: f32 = 4.0 + span * (i.to_f32() / denom)
+        c.line(pt(x, 3.5), pt(x + 0.05, 3.5), st)
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window
+// ---------------------------------------------------------------------------
+
+/// Render the SillyCompress window for state `s`.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let vw: f32 = v.width()
+    let content_w: f32 = std.num.min<f32>(std.num.max<f32>(vw - 44.0, 280.0), 720.0)
+    let inner_w: f32 = std.num.max<f32>(content_w - 28.0, 120.0)
+    let dialog_w: f32 = std.num.min<f32>(std.num.max<f32>(vw - 88.0, 260.0), 420.0)
+    let primary_mods: ui.Mods = match host_os() {
+        .MacOs => ui.Mods { cmd: true }
+        _ => ui.Mods { ctrl: true }
+    }
+
+    let bg_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: ui_rgb(C_BG_TOP)
+            to: ui_rgb(C_BG_BOTTOM)
+            vertical: true
+            rim_alpha: 0.0
+        })
+    })
+    v.stack("window", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let pad_st = v.style(ui.Style { pad: ui.Insets.all(22.0) })
+            v.row("center_row", ui.Box {
+                w: .Fixed { pt: vw }
+                h: .Hug
+                justify: .Center
+                align: .Start
+                style: pad_st
+            }) { mut v =>
+                v.col("content", ui.Box { w: .Fixed { pt: content_w }, h: .Hug, gap: 14.0 }) { mut v =>
+                    ui_draw_header(mut v)
+                    if s.has_source {
+                        ui_draw_file_card(mut v, s, s.is_working)
+                        ui_draw_size_card(mut v, s, inner_w)
+                        ui_draw_mode_card(mut v, s, inner_w)
+                        ui_draw_action(mut v, s)
+                        if s.is_working {
+                            ui_draw_progress(mut v, s, inner_w)
+                        }
+                        if s.has_result {
+                            ui_draw_result_card(mut v, s)
+                        }
+                    } else {
+                        ui_draw_drop_zone(mut v, s.is_probing, s.status)
+                    }
+                }
+            }
+        }
+        if !s.show_error && !s.is_probing {
+            v.key(ui.KeyIn.Char { ch: 111u32 }, primary_mods, Msg.ChooseFile)
+        }
+        if s.show_error {
+            ui_draw_error_overlay(mut v, s, dialog_w)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header
+// ---------------------------------------------------------------------------
+
+priv fn ui_draw_header(mut v: ui.View<Msg>) {
+    let card_st = ui_card_style(mut v, 12.0, 16.0)
+    v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: card_st }) { mut v =>
+        // The real SillyCompress icon: light app tile, graphite OriginalFrame
+        // ring, dark VideoFrame, and a white rounded play triangle. Geometry is
+        // scaled from icon.svg (1024 -> 38 pt).
+        let logo_st = v.style(ui.Style {
+            gradient: .Some(ui.Gradient {
+                from: ui_rgb(0xf8f8fa)
+                to: ui_rgb(0xe4e5ea)
+                vertical: true
+                rim_alpha: 0.0
+            })
+            radius: 8.5
+            shadow_blur: 8.0
+            shadow_dy: 2.0
+            shadow_alpha: 0.24
+        })
+        v.stack("logo", ui.Box {
+            w: .Fixed { pt: 38.0 }
+            h: .Fixed { pt: 38.0 }
+            style: logo_st
+        }) { mut v =>
+            v.decorative()
+
+            // Layer 1: OriginalFrame ring (x 182..842, y 232..792 at 1024;
+            // fill-opacity 0.55 as in icon.svg).
+            let layer1_st = v.style(ui.Style {
+                pad: ui.Insets { left: 6.75, top: 8.6, right: 6.75, bottom: 8.6 }
+            })
+            v.row("frame_layer", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+                style: layer1_st
+            }) { mut v =>
+                v.decorative()
+                let ring_st = v.style(ui.Style {
+                    gradient: .Some(ui.Gradient {
+                        from: ui_rgba(0x3a3a40, 0.55)
+                        to: ui_rgba(0x0b0b0d, 0.55)
+                        vertical: true
+                        rim_alpha: 0.0
+                    })
+                    radius: 5.8
+                })
+                v.row("frame_outer", ui.Box {
+                    w: .Fixed { pt: 24.5 }
+                    h: .Fixed { pt: 20.8 }
+                    align: .Center
+                    justify: .Center
+                    style: ring_st
+                }) { mut v =>
+                    v.decorative()
+                    let cutout_st = v.style(ui.Style {
+                        bg: .Some(ui_rgb(0xeeeef1))
+                        radius: 2.3
+                    })
+                    v.col("frame_cutout", ui.Box {
+                        w: .Fixed { pt: 18.3 }
+                        h: .Fixed { pt: 14.6 }
+                        style: cutout_st
+                    }) { mut v =>
+                        v.decorative()
+                    }
+                }
+            }
+
+            // Layer 2: VideoFrame (x 300..724, y 346..678 at 1024).
+            let layer2_st = v.style(ui.Style {
+                pad: ui.Insets { left: 11.15, top: 12.85, right: 11.15, bottom: 12.85 }
+            })
+            v.row("video_layer", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+                style: layer2_st
+            }) { mut v =>
+                v.decorative()
+                let video_st = v.style(ui.Style {
+                    gradient: .Some(ui.Gradient {
+                        from: ui_rgb(0x4e4e57)
+                        to: ui_rgb(0x050506)
+                        vertical: true
+                        rim_alpha: 0.0
+                    })
+                    radius: 3.5
+                })
+                v.col("video_outer", ui.Box {
+                    w: .Fixed { pt: 15.7 }
+                    h: .Fixed { pt: 12.3 }
+                    style: video_st
+                }) { mut v =>
+                    v.decorative()
+                }
+            }
+
+            // Layer 3: Play triangle (477.08,446.88 -> 477.08,577.12 -> 580.68,512).
+            v.canvas_static("play", ui.Size { w: 38.0, h: 38.0 }, |mut c| {
+                paint_logo_play(mut c)
+            })
+            v.decorative()
+        }
+        v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0, justify: .Center }) { mut v =>
+            let title_st = ui_text_style(mut v, 18.0, ui.FACE_SEMIBOLD, ui_rgb(C_TEXT))
+            v.text_box("title", "SillyCompress", .Fill, .Hug, title_st)
+            let sub_st = ui_text_style(mut v, 12.0, ui.FACE_REGULAR, ui_rgb(C_MUTED))
+            v.text_box("subtitle", "Shrink videos without the fuss", .Fill, .Hug, sub_st)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Empty state: drop zone
+// ---------------------------------------------------------------------------
+
+priv fn ui_draw_drop_zone(mut v: ui.View<Msg>, probing: bool, status: str) {
+    let drop_id = v.scope_id().child("drop_zone")
+    if probing {
+        let busy_st = v.style(ui.Style {
+            bg: .Some(ui_rgb(C_CARD))
+            border_w: 1.0
+            border: .Some(ui_rgba(0xffffff, 0.10))
+            radius: 18.0
+            pad: ui.Insets.all(24.0)
+            shadow_blur: 18.0
+            shadow_dy: 6.0
+            shadow_alpha: 0.25
+            opacity: 0.88
+        })
+        v.col("drop_zone", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 200.0 }
+            style: busy_st
+            align: .Center
+            justify: .Center
+            gap: 10.0
+        }) { mut v =>
+            v.describe(ui.DISABLED, "Reading video…")
+
+            v.row("dz_icon", ui.Box {
+                w: .Fixed { pt: 60.0 }
+                h: .Fixed { pt: 48.0 }
+                align: .Center
+                justify: .Center
+            }) { mut v =>
+                v.decorative()
+                ui.kit.spinner(mut v, "spinner", 30.0, ui_rgb(C_ICON))
+            }
+
+            let title: str = if status.len() > 0 { status.clone() } else { "Reading video…" }
+            v.col("dz_text", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                let title_st = v.style(ui.Style {
+                    font: ui.Font.aligned(18.0, ui.FACE_SEMIBOLD, .Center)
+                    color: .Some(ui_rgb(C_TEXT))
+                })
+                v.text_box("dz_title", title, .Fill, .Hug, title_st)
+                let sub_st = v.style(ui.Style {
+                    font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
+                    color: .Some(ui_rgb(C_MUTED))
+                })
+                v.text_box("dz_subtitle", "Checking duration, size and frame rate", .Fill, .Hug, sub_st)
+            }
+        }
+        return
+    }
+    let dz_st = v.style(ui.Style {
+        bg: .Some(ui_rgb(C_CARD))
+        hover_bg: .Some(ui_rgb(C_CARD_HOVER))
+        pressed_bg: .Some(ui_rgb(C_CARD_PRESSED))
+        border_w: 1.0
+        border: .Some(ui_rgba(0xffffff, 0.10))
+        hover_border: .Some(ui_rgba(0xffffff, 0.18))
+        pressed_border: .Some(ui_rgba(0xffffff, 0.13))
+        radius: 18.0
+        pad: ui.Insets.all(24.0)
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.25
+        focus_for: drop_id
+    })
+    v.col("drop_zone", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 200.0 }
+        style: dz_st
+        align: .Center
+        justify: .Center
+        gap: 10.0
+    }) { mut v =>
+        v.on_click(Msg.ChooseFile)
+        v.describe(0u8, "Choose a video")
+
+        v.canvas_static("dz_icon", ui.Size { w: 60.0, h: 48.0 }, |mut c| {
+            paint_folder_plus(mut c)
+        })
+        v.decorative()
+
+        v.col("dz_text", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+            let title_st = v.style(ui.Style {
+                font: ui.Font.aligned(18.0, ui.FACE_SEMIBOLD, .Center)
+                color: .Some(ui_rgb(C_TEXT))
+            })
+            v.text_box("dz_title", "Drop a video here", .Fill, .Hug, title_st)
+            let sub_st = v.style(ui.Style {
+                font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
+                color: .Some(ui_rgb(C_MUTED))
+            })
+            v.text_box("dz_subtitle", "or click to browse", .Fill, .Hug, sub_st)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File card
+// ---------------------------------------------------------------------------
+
+priv fn ui_draw_file_card(mut v: ui.View<Msg>, s: State, working: bool) {
+    let card_st = ui_card_style(mut v, 14.0, 14.0)
+    let name: str = if s.source_name.len() > 0 { s.source_name.clone() } else { file_name_of(s.source_path) }
+    v.row("file_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: card_st }) { mut v =>
+        v.canvas_static("file_icon", ui.Size { w: 30.0, h: 26.0 }, |mut c| {
+            paint_film_icon(mut c)
+        })
+        v.decorative()
+        v.col("file_info", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Start }) { mut v =>
+            let name_st = ui_text_style(mut v, 15.0, ui.FACE_MEDIUM, ui_rgb(C_TEXT))
+            v.text_box("file_name", name, .Fill, .Hug, name_st)
+            let meta_st = ui_text_style(mut v, 12.0, ui.FACE_REGULAR, ui_rgb(C_MUTED))
+            let meta = "${s.size_text()}  ·  ${s.duration_text()}  ·  ${s.dimensions_text()}"
+            v.text_box("file_meta", meta, .Fill, .Hug, meta_st)
+        }
+        ui_clear_button(mut v, working)
+    }
+}
+
+priv fn ui_clear_button(mut v: ui.View<Msg>, working: bool) {
+    let clear_id = v.scope_id().child("clear")
+    if working {
+        let dis_st = v.style(ui.Style {
+            bg: .Some(ui_rgba(0xffffff, 0.04))
+            corners: .Circle
+            opacity: 0.45
+        })
+        v.row("clear", ui.Box {
+            w: .Fixed { pt: 30.0 }
+            h: .Fixed { pt: 30.0 }
+            align: .Center
+            justify: .Center
+            style: dis_st
+        }) { mut v =>
+            v.describe(ui.DISABLED, "Clear video")
+            let glyph_st = v.style(ui.Style {
+                font: ui.Font.aligned(18.0, ui.FACE_MEDIUM, .Center)
+                color: .Some(ui_rgb(C_MUTED))
+            })
+            v.text("x", "×", glyph_st)
+        }
+        return
+    }
+    let action_id = clear_id.child("action")
+    v.stack("clear", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(ui_rgba(0xffffff, 0.05))
+            hover_bg: .Some(ui_rgba(0xffffff, 0.11))
+            pressed_bg: .Some(ui_rgba(0xffffff, 0.15))
+            corners: .Circle
+            pad: ui.Insets.zero()
+            focus_for: action_id
+        })
+        v.button_box("action", "Clear video", .Fill, .Fill, action_st, Msg.Clear)
+        v.describe(0u8, "Clear video")
+        let glyph_st = v.style(ui.Style {
+            font: ui.Font.aligned(18.0, ui.FACE_MEDIUM, .Center)
+            color: .Some(ui_rgb(C_MUTED))
+        })
+        v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.text("x", "×", glyph_st)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Size control card
+// ---------------------------------------------------------------------------
+
+priv fn ui_draw_size_card(mut v: ui.View<Msg>, s: State, inner_w: f32) {
+    let card_st = ui_card_style(mut v, 14.0, 14.0)
+    let target_mb: f64 = s.target_mb
+    v.col("size_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+        v.row("target_header", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            let label_st = ui_text_style(mut v, 14.0, ui.FACE_SEMIBOLD, ui_rgb(C_TEXT))
+            v.text("label", "Target size", label_st)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            let value_st = ui_text_style(mut v, 19.0, ui.FACE_SEMIBOLD, ui_rgb(C_TEXT_DIM))
+            v.text("value", "${rounded_target_mb(target_mb)} MB", value_st)
+        }
+
+        ui_slider(
+            mut v,
+            "slider",
+            target_mb.to_f32(),
+            1.0,
+            s.max_slider().to_f32(),
+            1.0,
+            inner_w,
+            s.is_working,
+        )
+
+        v.canvas_static("ticks", ui.Size { w: inner_w, h: 7.0 }, |mut c| {
+            paint_tick_ruler(inner_w, mut c)
+        })
+        v.decorative()
+
+        let presets: Vec<u32> = s.preset_list()
+        let labels = Vec.with_capacity<str>(presets.len())
+        for i in 0..presets.len() {
+            labels.push(preset_label(presets[i]))
+        }
+        let sel_mb: u64 = rounded_target_mb(target_mb)
+        let choice: u64 = 1_000_000u64
+        let j: u64 = 0u64
+        while j < presets.len() {
+            if presets[j].to_u64() == sel_mb {
+                choice = j
+            }
+            j += 1u64
+        }
+        ui_segmented(mut v, "presets", labels, choice, inner_w, s.is_working, |i| Msg.PickPreset(presets[i]))
+
+        let p: Plan = plan(s.plan_spec(), target_mb, s.mode)
+        v.row("output_hint", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.canvas_static("output_icon", ui.Size { w: 14.0, h: 14.0 }, |mut c| {
+                paint_compress_icon(mut c)
+            })
+            v.decorative()
+            let hint_st = ui_text_style(mut v, 12.0, ui.FACE_REGULAR, ui_rgb(C_MUTED))
+            v.text_box("output_text", "Output ${p.summary()}", .Fill, .Hug, hint_st)
+        }
+    }
+}
+
+/// A neutral monochrome slider matching the dark cards. Reuses the kit's pure
+/// range math and keyboard stepping while painting with the app palette.
+priv fn ui_slider(
+    mut v: ui.View<Msg>,
+    key: str,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    step: f32,
+    width: f32,
+    disabled: bool,
+) {
+    let spec = ui.kit.SliderSpec { min: min_v, max: max_v, step, width, disabled }
+    let ratio: f32 = ui.kit.slider_ratio(value, spec)
+    let travel: f32 = width - 18.0
+    let thumb_x: f32 = travel * ratio
+    let fill_w: f32 = if ratio > 0.0 { thumb_x + 9.0 } else { 0.0 }
+    let pct: u64 = std.f32.round(ratio * 100.0).to_u64()
+    let root_st = v.style(ui.Style { opacity: if disabled { 0.45 } else { 1.0 } })
+    v.stack(key, ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fixed { pt: 26.0 }
+        style: root_st
+    }) { mut v =>
+        let focus_owner = if disabled {
+            let dis_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+            v.col("action", ui.Box { w: .Fill, h: .Fill, style: dis_st }) { mut v =>
+                v.describe_u64(ui.DISABLED, pct)
+            }
+            ui.NO_KEY
+        } else {
+            let owner = v.scope_id().child("action")
+            let inc_msg = Msg.SetTarget(ui.kit.slider_step_by(value, 1, spec).to_f64())
+            let dec_msg = Msg.SetTarget(ui.kit.slider_step_by(value, -1, spec).to_f64())
+            let page_inc = Msg.SetTarget(ui.kit.slider_step_by(value, 10, spec).to_f64())
+            let page_dec = Msg.SetTarget(ui.kit.slider_step_by(value, -10, spec).to_f64())
+            let min_msg = Msg.SetTarget(ui.kit.slider_from_ratio(0.0, spec).to_f64())
+            let max_msg = Msg.SetTarget(ui.kit.slider_from_ratio(1.0, spec).to_f64())
+            let action_st = v.style(ui.Style {
+                font: ui.Font.sized(0.0, 0u8)
+                bg: .Some(ui.Color.clear())
+                pad: ui.Insets.zero()
+            })
+            v.button_box("action", "Target size", .Fill, .Fill, action_st, inc_msg)
+            v.describe_u64(0u8, pct)
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                if ev.kind is .Cancel { return .None }
+                let span = ev.rect.w - 18.0
+                let r = if span > 0.0 {
+                    (ev.x - ev.rect.x - 9.0) / span
+                } else {
+                    0.0
+                }
+                let next = ui.kit.slider_from_ratio(r, spec)
+                if next == value { .None } else { .Some(Msg.SetTarget(next.to_f64())) }
+            })
+            v.on_key(.Left, ui.Mods {}, move dec_msg)
+            v.on_key(.Down, ui.Mods {}, move dec_msg)
+            v.on_key(.Right, ui.Mods {}, move inc_msg)
+            v.on_key(.Up, ui.Mods {}, move inc_msg)
+            v.on_key(.PageDown, ui.Mods {}, move page_dec)
+            v.on_key(.PageUp, ui.Mods {}, move page_inc)
+            v.on_key(.Home, ui.Mods {}, move min_msg)
+            v.on_key(.End, ui.Mods {}, move max_msg)
+            owner
+        }
+
+        v.stack("visual", ui.Box.fill()) { mut v =>
+            v.decorative()
+            v.row("track_row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                let track_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(ui_rgb(C_SLIDER_TRACK))
+                    clip_children: true
+                })
+                v.row("track", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: 4.0 }
+                    style: track_st
+                }) { mut v =>
+                    let fill_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(ui_rgb(C_SLIDER_FILL))
+                        opacity: if ratio > 0.0 { 1.0 } else { 0.0 }
+                    })
+                    v.col("fill", ui.Box {
+                        w: .Fixed { pt: fill_w }
+                        h: .Fill
+                        style: fill_st
+                    }) { mut _v => }
+                }
+            }
+            let thumb_row_st = v.style(ui.Style {
+                pad: ui.Insets { left: thumb_x, top: 0.0, right: travel - thumb_x, bottom: 0.0 }
+            })
+            v.row("thumb_row", ui.Box { w: .Fill, h: .Fill, align: .Center, style: thumb_row_st }) { mut v =>
+                let thumb_st = v.style(ui.Style {
+                    corners: .Circle
+                    bg: .Some(ui_rgb(C_THUMB))
+                    border_w: 1.0
+                    border: .Some(ui_rgba(0x000000, 0.28))
+                    shadow_blur: 4.0
+                    shadow_dy: 1.0
+                    shadow_alpha: 0.36
+                    focus_for: focus_owner
+                })
+                v.col("thumb", ui.Box {
+                    w: .Fixed { pt: 18.0 }
+                    h: .Fixed { pt: 18.0 }
+                    style: thumb_st
+                }) { mut _v => }
+            }
+        }
+    }
+}
+
+/// Animated segmented control in the neutral palette. The selection plate is a
+/// single node that glides to the chosen slot on the kit's snap curve.
+priv fn ui_segmented(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    choice: u64,
+    width: f32,
+    disabled: bool,
+    pick: |u64| -> Msg,
+) {
+    let count: u64 = labels.len()
+    if count == 0u64 || !std.f32.is_finite(width) || width <= 4.0 {
+        return
+    }
+    let item_w: f32 = (width - 4.0) / count.to_f32()
+    let root_st = v.style(ui.Style {
+        radius: 11.0
+        pad: ui.Insets.xy(2.0, 2.0)
+        bg: .Some(ui_rgb(C_TRACK))
+        border_w: 1.0
+        border: .Some(ui_rgba(0xffffff, 0.08))
+        opacity: if disabled { 0.45 } else { 1.0 }
+    })
+    v.stack(key, ui.Box {
+        style: root_st
+        w: .Fixed { pt: width }
+        h: .Fixed { pt: 34.0 }
+    }) { mut v =>
+        v.row("rail", ui.Box.fill()) { mut v =>
+            v.decorative()
+            if choice < count {
+                v.spacer("left", .Fixed { pt: choice.to_f32() * item_w }, .Fill)
+                let plate_st = v.style(ui.Style {
+                    radius: 8.0
+                    bg: .Some(ui_rgb(C_PILL))
+                    border_w: 1.0
+                    border: .Some(ui_rgba(0xffffff, 0.18))
+                    transition: .Curve(ui.motion.SNAP.enter)
+                })
+                v.rect("choice", ui.Box {
+                    style: plate_st
+                    w: .Fixed { pt: item_w }
+                    h: .Fill
+                })
+            }
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            for i in 0..count {
+                let selected: bool = i == choice
+                if disabled {
+                    let flags: u8 = ui.SELECTABLE | ui.DISABLED | (if selected { ui.SELECTED } else { 0u8 })
+                    v.col(labels[i], ui.Box {
+                        w: .Fixed { pt: item_w }
+                        h: .Fill
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        v.describe(flags, "")
+                        let txt_st = v.style(ui.Style {
+                            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+                            color: .Some(if selected { ui_rgb(C_TEXT) } else { ui_rgb(C_SUBTLE) })
+                        })
+                        v.text("label", labels[i], txt_st)
+                    }
+                } else {
+                    let item_id = v.scope_id().child(labels[i])
+                    let item_st = v.style(ui.Style {
+                        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+                        text_trim: .Cap
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(ui_rgba(0xffffff, 0.06))
+                        pressed_bg: .Some(ui_rgba(0xffffff, 0.11))
+                        color: .Some(if selected { ui_rgb(C_TEXT) } else { ui_rgb(C_SUBTLE) })
+                        radius: 8.0
+                        pad: ui.Insets.zero()
+                        focus_for: item_id
+                    })
+                    v.button_box(labels[i], labels[i], .Fixed { pt: item_w }, .Fill, item_st, pick(i))
+                    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mode card
+// ---------------------------------------------------------------------------
+
+priv fn ui_draw_mode_card(mut v: ui.View<Msg>, s: State, inner_w: f32) {
+    let card_st = ui_card_style(mut v, 14.0, 14.0)
+    v.col("mode_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+        ui_segmented(
+            mut v,
+            "mode_seg",
+            [QualityMode.Fast.title(), QualityMode.Quality.title()],
+            s.mode.index(),
+            inner_w,
+            s.is_working,
+            |i| Msg.SetMode(QualityMode.from_index(i)),
+        )
+        let detail_st = ui_text_style(mut v, 12.0, ui.FACE_REGULAR, ui_rgb(C_MUTED))
+        v.text_box("mode_detail", s.mode.detail(), .Fill, .Hug, detail_st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primary action
+// ---------------------------------------------------------------------------
+
+priv fn ui_draw_action(mut v: ui.View<Msg>, s: State) {
+    let target_mb: u64 = rounded_target_mb(s.target_mb)
+    let label = if s.is_working {
+        "Squishing…"
+    } else {
+        "Compress to ${target_mb} MB"
+    }
+    if s.is_working {
+        let btn_st = v.style(ui.Style {
+            bg: .Some(ui_rgb(C_PRIMARY_DISABLED))
+            border_w: 1.0
+            border: .Some(ui_rgba(0xffffff, 0.12))
+            corners: .Capsule
+            opacity: 0.75
+        })
+        v.row("compress_btn", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 46.0 }
+            gap: 10.0
+            align: .Center
+            justify: .Center
+            style: btn_st
+        }) { mut v =>
+            v.describe(ui.DISABLED, label)
+            ui.kit.spinner(mut v, "spinner", 17.0, ui_white(0.92))
+            let txt_st = ui_text_style(mut v, 15.0, ui.FACE_SEMIBOLD, ui_white(0.92))
+            v.text("label", label, txt_st)
+        }
+        return
+    }
+    let btn_id = v.scope_id().child("compress_btn")
+    let btn_st = v.style(ui.Style {
+        bg: .Some(ui_rgb(C_PRIMARY))
+        hover_bg: .Some(ui_rgb(C_PRIMARY_HOVER))
+        pressed_bg: .Some(ui_rgb(C_PRIMARY_PRESSED))
+        border_w: 1.0
+        border: .Some(ui_rgba(0xffffff, 0.12))
+        hover_border: .Some(ui_rgba(0xffffff, 0.20))
+        pressed_border: .Some(ui_rgba(0xffffff, 0.10))
+        corners: .Capsule
+        shadow_blur: 10.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.22
+        focus_for: btn_id
+    })
+    v.row("compress_btn", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 46.0 }
+        gap: 9.0
+        align: .Center
+        justify: .Center
+        style: btn_st
+    }) { mut v =>
+        v.on_click(Msg.Compress)
+        v.describe(0u8, label)
+        v.canvas_static("icon", ui.Size { w: 18.0, h: 18.0 }, |mut c| {
+            paint_circle_arrow_down(mut c)
+        })
+        v.decorative()
+        let txt_st = ui_text_style(mut v, 15.0, ui.FACE_SEMIBOLD, ui_white(1.0))
+        v.text("label", label, txt_st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progress panel
+// ---------------------------------------------------------------------------
+
+priv fn ui_draw_progress(mut v: ui.View<Msg>, s: State, inner_w: f32) {
+    let card_st = ui_card_style(mut v, 14.0, 14.0)
+    let frac: f64 = if std.f64.is_finite(s.progress) {
+        std.f64.max(0.0, std.f64.min(1.0, s.progress))
+    } else {
+        0.0
+    }
+    let pct: u64 = std.f64.round(frac * 100.0).to_u64()
+    let status: str = if s.status.len() > 0 { s.status.clone() } else { "Working…" }
+    v.col("progress_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+        v.row("progress_head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            let status_st = ui_text_style(mut v, 12.0, ui.FACE_REGULAR, ui_rgb(C_MUTED))
+            v.text("status", status, status_st)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            let pct_st = ui_text_style(mut v, 12.0, ui.FACE_SEMIBOLD, ui_rgb(C_TEXT))
+            v.text("percent", "${pct}%", pct_st)
+        }
+        ui_progress_bar(mut v, "progress_bar", frac.to_f32(), inner_w)
+    }
+}
+
+priv fn ui_progress_bar(mut v: ui.View<Msg>, key: str, ratio: f32, width: f32) {
+    let r: f32 = ui.clamp01(ratio)
+    let track_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui_rgb(C_PROGRESS_TRACK))
+        clip_children: true
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fixed { pt: 6.0 }
+        style: track_st
+    }) { mut v =>
+        let fill_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(ui_rgb(C_PROGRESS_FILL))
+            opacity: if r > 0.0 { 1.0 } else { 0.0 }
+        })
+        v.col("fill", ui.Box {
+            w: .Fixed { pt: width * r }
+            h: .Fill
+            style: fill_st
+        }) { mut _v => }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Result card
+// ---------------------------------------------------------------------------
+
+priv fn ui_draw_result_card(mut v: ui.View<Msg>, s: State) {
+    let card_st = ui_card_style(mut v, 14.0, 14.0)
+    let result_name: str = if s.result_name.len() > 0 {
+        s.result_name.clone()
+    } else {
+        file_name_of(s.result_path)
+    }
+    let red: f64 = if std.f64.is_finite(s.reduction) && s.reduction > 0.0 { s.reduction } else { 0.0 }
+    let rpct: u64 = std.f64.round(red).to_u64()
+    v.col("result_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+        v.row("done_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.canvas_static("done_badge", ui.Size { w: 24.0, h: 24.0 }, |mut c| {
+                paint_check_badge(mut c)
+            })
+            v.decorative()
+            let done_st = ui_text_style(mut v, 15.0, ui.FACE_SEMIBOLD, ui_rgb(C_TEXT))
+            v.text("done_title", "Done", done_st)
+        }
+        v.row("result_size_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            let size_st = ui_text_style(mut v, 22.0, ui.FACE_SEMIBOLD, ui_rgb(C_TEXT))
+            v.text("result_size", format_mb(megabytes(s.result_size)), size_st)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            let red_st = ui_text_style(mut v, 13.0, ui.FACE_MEDIUM, ui_rgb(C_TEXT_DIM))
+            v.text("result_reduction", "−${rpct}% smaller", red_st)
+        }
+        let name_st = ui_text_style(mut v, 12.5, ui.FACE_REGULAR, ui_rgb(C_MUTED))
+        v.text_box("result_name", result_name, .Fill, .Hug, name_st)
+        let at_st = ui_text_style(mut v, 12.0, ui.FACE_REGULAR, ui_rgb(C_FAINT))
+        v.text_box("encoded_at", "Encoded at ${s.result_plan.summary()}", .Fill, .Hug, at_st)
+        v.row("result_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            ui_secondary_button(mut v, "reveal_btn", "Show in Folder", Msg.Reveal)
+            ui_secondary_button(mut v, "new_btn", "New video", Msg.NewVideo)
+        }
+    }
+}
+
+priv fn ui_secondary_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+        bg: .Some(ui_rgba(0xffffff, 0.07))
+        hover_bg: .Some(ui_rgba(0xffffff, 0.13))
+        pressed_bg: .Some(ui_rgba(0xffffff, 0.18))
+        color: .Some(ui_rgb(C_TEXT))
+        border_w: 1.0
+        border: .Some(ui_rgba(0xffffff, 0.14))
+        hover_border: .Some(ui_rgba(0xffffff, 0.26))
+        pressed_border: .Some(ui_rgba(0xffffff, 0.20))
+        radius: 10.0
+        pad: ui.Insets.xy(15.0, 8.0)
+        focus_for: id
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 36.0 }, st, move msg)
+}
+
+// ---------------------------------------------------------------------------
+// Error modal
+// ---------------------------------------------------------------------------
+
+priv fn ui_draw_error_overlay(mut v: ui.View<Msg>, s: State, dialog_w: f32) {
+    let overlay_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui_rgba(0x000000, 0.66))
+    })
+    v.col("error_overlay", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: overlay_st
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.DismissError)
+        let card_st = v.style(ui.Style {
+            bg: .Some(ui_rgb(C_CARD))
+            border_w: 1.0
+            border: .Some(ui_rgba(0xffffff, 0.14))
+            radius: 16.0
+            pad: ui.Insets.all(20.0)
+            shadow_blur: 36.0
+            shadow_dy: 14.0
+            shadow_alpha: 0.50
+        })
+        v.col("error_card", ui.Box {
+            w: .Fixed { pt: dialog_w }
+            h: .Hug
+            gap: 12.0
+            style: card_st
+        }) { mut v =>
+            v.row("error_head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                let warn_st = v.style(ui.Style {
+                    corners: .Circle
+                    bg: .Some(ui_rgba(0xffffff, 0.08))
+                    border_w: 1.0
+                    border: .Some(ui_rgba(0xffffff, 0.20))
+                })
+                v.row("error_icon", ui.Box {
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                    style: warn_st
+                }) { mut v =>
+                    v.decorative()
+                    let bang_st = v.style(ui.Style {
+                        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center)
+                        color: .Some(ui_rgb(C_TEXT))
+                    })
+                    v.text("bang", "!", bang_st)
+                }
+                let title_st = ui_text_style(mut v, 16.0, ui.FACE_SEMIBOLD, ui_rgb(C_TEXT))
+                v.text("error_title", "Something went wrong", title_st)
+            }
+            let msg_st = ui_text_style(mut v, 13.0, ui.FACE_REGULAR, ui_rgb(C_MUTED))
+            v.text_box("error_message", s.error_message, .Fill, .Hug, msg_st)
+            v.row("error_actions", ui.Box { w: .Fill, h: .Hug, justify: .End, align: .Center }) { mut v =>
+                let ok_id = v.scope_id().child("ok_btn")
+                let ok_st = v.style(ui.Style {
+                    font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, .Center)
+                    text_trim: .Cap
+                    bg: .Some(ui_rgb(C_PRIMARY))
+                    hover_bg: .Some(ui_rgb(C_PRIMARY_HOVER))
+                    pressed_bg: .Some(ui_rgb(C_PRIMARY_PRESSED))
+                    color: .Some(ui_white(1.0))
+                    border_w: 1.0
+                    border: .Some(ui_rgba(0xffffff, 0.18))
+                    hover_border: .Some(ui_rgba(0xffffff, 0.28))
+                    pressed_border: .Some(ui_rgba(0xffffff, 0.12))
+                    radius: 10.0
+                    pad: ui.Insets.xy(22.0, 8.0)
+                    focus_for: ok_id
+                })
+                v.button_box("ok_btn", "OK", .Hug, .Fixed { pt: 36.0 }, ok_st, Msg.DismissError)
+            }
+        }
+    }
+}

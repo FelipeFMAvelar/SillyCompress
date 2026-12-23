@@ -1,0 +1,142 @@
+namespace silly.progress_tests
+
+fn approx(a: f64, b: f64) -> bool {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        false
+    } else {
+        std.f64.abs(a - b) <= 1e-9
+    }
+}
+
+fn is_some_approx(got: Option<f64>, want: f64) -> bool {
+    match got {
+        .Some(v) => approx(v, want),
+        .None => false,
+    }
+}
+
+test "parse out_time_us" {
+    assert is_some_approx(silly.parse_out_time_s("out_time_us=1234567"), 1.234567)
+    assert is_some_approx(silly.parse_out_time_s("out_time_us=0"), 0.0)
+    assert is_some_approx(silly.parse_out_time_s("out_time_us=500000"), 0.5)
+    assert is_some_approx(silly.parse_out_time_s("out_time_us=10000000"), 10.0)
+}
+
+test "out_time_ms carries microseconds like out_time_us" {
+    assert is_some_approx(silly.parse_out_time_s("out_time_ms=2500000"), 2.5)
+    assert is_some_approx(silly.parse_out_time_s("out_time_ms=1500000"), 1.5)
+    assert is_some_approx(silly.parse_out_time_s("out_time_ms=0"), 0.0)
+}
+
+test "parse out_time clock format" {
+    assert is_some_approx(silly.parse_out_time_s("out_time=00:00:05.123456"), 5.123456)
+    assert is_some_approx(silly.parse_out_time_s("out_time=01:02:03.500000"), 3723.5)
+    assert is_some_approx(silly.parse_out_time_s("out_time=00:01:00.000000"), 60.0)
+    assert is_some_approx(silly.parse_out_time_s("out_time=100:00:00.000000"), 360000.0)
+    assert is_some_approx(silly.parse_out_time_s("out_time=00:00:12"), 12.0)
+    assert is_some_approx(silly.parse_out_time_s("out_time=00:00:12.25"), 12.25)
+}
+
+test "N/A values are rejected" {
+    assert silly.parse_out_time_s("out_time=N/A").is_none()
+    assert silly.parse_out_time_s("out_time_us=N/A").is_none()
+    assert silly.parse_out_time_s("out_time_ms=N/A").is_none()
+}
+
+test "CRLF and surrounding whitespace are trimmed" {
+    assert is_some_approx(silly.parse_out_time_s("out_time_us=1000000\r"), 1.0)
+    assert is_some_approx(silly.parse_out_time_s("out_time_us=1000000\r\n"), 1.0)
+    assert is_some_approx(silly.parse_out_time_s("  out_time=00:00:02.000000\r"), 2.0)
+    assert is_some_approx(silly.parse_out_time_s("\tout_time_ms=2000000 \r"), 2.0)
+}
+
+test "unknown progress keys are ignored" {
+    assert silly.parse_out_time_s("frame=120").is_none()
+    assert silly.parse_out_time_s("fps=30.00").is_none()
+    assert silly.parse_out_time_s("progress=continue").is_none()
+    assert silly.parse_out_time_s("progress=end").is_none()
+    assert silly.parse_out_time_s("bitrate=1234.5kbits/s").is_none()
+    assert silly.parse_out_time_s("total_size=12345").is_none()
+    assert silly.parse_out_time_s("out_time_us").is_none()
+    assert silly.parse_out_time_s("xout_time_us=1000").is_none()
+    assert silly.parse_out_time_s("").is_none()
+}
+
+test "malformed values are rejected" {
+    assert silly.parse_out_time_s("out_time_us=abc").is_none()
+    assert silly.parse_out_time_s("out_time_us=").is_none()
+    assert silly.parse_out_time_s("out_time_us=1.5").is_none()
+    assert silly.parse_out_time_s("out_time_us=+1000").is_none()
+    assert silly.parse_out_time_s("out_time_ms=12x").is_none()
+    assert silly.parse_out_time_s("out_time=").is_none()
+    assert silly.parse_out_time_s("out_time=00:00").is_none()
+    assert silly.parse_out_time_s("out_time=aa:bb:cc").is_none()
+    assert silly.parse_out_time_s("out_time=00:60:00").is_none()
+    assert silly.parse_out_time_s("out_time=00:00:60").is_none()
+    assert silly.parse_out_time_s("out_time=00:00:01.").is_none()
+    assert silly.parse_out_time_s("out_time=00:00:01.xyz").is_none()
+    assert silly.parse_out_time_s("out_time=00:00:1").is_none()
+    assert silly.parse_out_time_s("out_time=1:2:3").is_none()
+    assert silly.parse_out_time_s("out_time=-").is_none()
+    assert silly.parse_out_time_s("out_time_us=-").is_none()
+    assert silly.parse_out_time_s("out_time_us=-12x").is_none()
+}
+
+test "negative times clamp to zero and negative garbage is rejected" {
+    assert is_some_approx(silly.parse_out_time_s("out_time_us=-500000"), 0.0)
+    assert is_some_approx(silly.parse_out_time_s("out_time_ms=-1"), 0.0)
+    assert is_some_approx(silly.parse_out_time_s("out_time=-00:00:01.500000"), 0.0)
+    assert is_some_approx(silly.progress_fraction("out_time_us=-500000", 10.0), 0.0)
+    assert silly.parse_out_time_s("out_time_us=--5").is_none()
+    assert silly.parse_out_time_s("out_time=-xx:00:00").is_none()
+}
+
+test "fraction for duration clamps and guards invalid durations" {
+    assert approx(silly.fraction_for_duration(5.0, 10.0), 0.5)
+    assert approx(silly.fraction_for_duration(20.0, 10.0), 1.0)
+    assert approx(silly.fraction_for_duration(-2.0, 10.0), 0.0)
+    assert approx(silly.fraction_for_duration(0.0, 10.0), 0.0)
+    assert approx(silly.fraction_for_duration(5.0, 0.0), 0.0)
+    assert approx(silly.fraction_for_duration(5.0, -10.0), 0.0)
+    assert approx(silly.fraction_for_duration(5.0, std.f64.NAN), 0.0)
+    assert approx(silly.fraction_for_duration(5.0, std.f64.INFINITY), 0.0)
+    assert approx(silly.fraction_for_duration(5.0, std.f64.NEG_INFINITY), 0.0)
+}
+
+test "NaN guards" {
+    assert approx(silly.fraction_for_duration(std.f64.NAN, 10.0), 0.0)
+    assert approx(silly.fraction_for_duration(std.f64.INFINITY, 10.0), 1.0)
+    assert approx(silly.fraction_for_duration(std.f64.NEG_INFINITY, 10.0), 0.0)
+    assert approx(silly.clamp_fraction(std.f64.NAN), 0.0)
+    assert approx(silly.clamp_fraction(std.f64.INFINITY), 1.0)
+    assert approx(silly.clamp_fraction(std.f64.NEG_INFINITY), 0.0)
+    assert approx(silly.clamp_fraction(-0.5), 0.0)
+    assert approx(silly.clamp_fraction(1.5), 1.0)
+    assert approx(silly.clamp_fraction(0.25), 0.25)
+    assert approx(silly.scaled_fraction(std.f64.NAN, 0.2, 0.8), 0.2)
+    assert approx(silly.scaled_fraction(std.f64.INFINITY, 0.2, 0.8), 0.2)
+    assert approx(silly.scaled_fraction(std.f64.NEG_INFINITY, 0.2, 0.8), 0.2)
+    assert approx(silly.scaled_fraction(0.5, 0.2, std.f64.NAN), 0.2)
+}
+
+test "scaled fraction covers pass ranges" {
+    assert approx(silly.scaled_fraction(0.0, 0.0, 0.2), 0.0)
+    assert approx(silly.scaled_fraction(0.5, 0.0, 0.2), 0.1)
+    assert approx(silly.scaled_fraction(1.0, 0.0, 0.2), 0.2)
+    assert approx(silly.scaled_fraction(0.0, 0.2, 0.8), 0.2)
+    assert approx(silly.scaled_fraction(0.5, 0.2, 0.8), 0.6)
+    assert approx(silly.scaled_fraction(1.0, 0.2, 0.8), 1.0)
+    assert approx(silly.scaled_fraction(-2.0, 0.2, 0.8), 0.2)
+    assert approx(silly.scaled_fraction(4.0, 0.2, 0.8), 1.0)
+    assert approx(silly.scaled_fraction(0.25, 0.2, 0.8), 0.4)
+}
+
+test "progress_fraction combines parsing and clamping" {
+    assert is_some_approx(silly.progress_fraction("out_time_ms=5000000", 10.0), 0.5)
+    assert is_some_approx(silly.progress_fraction("out_time_us=2500000", 10.0), 0.25)
+    assert is_some_approx(silly.progress_fraction("out_time=00:00:20.000000", 10.0), 1.0)
+    assert is_some_approx(silly.progress_fraction("out_time_us=1000000", 0.0), 0.0)
+    assert silly.progress_fraction("progress=continue", 10.0).is_none()
+    assert silly.progress_fraction("out_time_us=N/A", 10.0).is_none()
+    assert silly.progress_fraction("out_time_us=abc", 10.0).is_none()
+}

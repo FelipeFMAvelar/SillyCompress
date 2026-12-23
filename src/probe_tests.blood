@@ -1,0 +1,396 @@
+/// Pure tests for ffprobe metadata parsing: frame-rate strings, display
+/// rotation, and JSON probe results (including realistic ffprobe fixtures).
+namespace silly.probe_tests
+
+priv fn fps_close(got: Option<f64>, want: f64) -> bool {
+    match got {
+        .Some(value) => std.f64.abs(value - want) < 1e-9,
+        .None => false,
+    }
+}
+
+priv fn must_probe(json_text: str) -> silly.ProbeResult fails { silly.SillyError } {
+    silly.parse_probe_json(json_text)?
+}
+
+priv fn probe_error_detail(json_text: str) -> str {
+    let result: Result<silly.ProbeResult, silly.SillyError> = try {
+        .Ok(silly.parse_probe_json(json_text)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Ok(_) => "unexpected success",
+        .Err(silly.SillyError.ProbeFailed { detail }) => detail,
+        .Err(_) => "unexpected error",
+    }
+}
+
+priv fn side_rotation_fixture(rotation_json: str) -> str {
+    let template = r##"{
+        "format": { "duration": "5.0" },
+        "streams": [{
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "avg_frame_rate": "30/1",
+            "side_data_list": [{
+                "side_data_type": "Display Matrix",
+                "rotation": __ROTATION__
+            }]
+        }]
+    }"##
+    template.replace("__ROTATION__", rotation_json)
+}
+
+priv fn tag_rotate_fixture(rotate_json: str) -> str {
+    let template = r##"{
+        "format": { "duration": "3.5" },
+        "streams": [{
+            "codec_type": "video",
+            "width": 1280,
+            "height": 720,
+            "avg_frame_rate": "25/1",
+            "tags": { "rotate": __ROTATE__ }
+        }]
+    }"##
+    template.replace("__ROTATE__", rotate_json)
+}
+
+test "parse_fps reads fractional, integer, and trimmed frame rates" {
+    assert fps_close(silly.parse_fps("30000/1001"), 30000.0 / 1001.0)
+    assert fps_close(silly.parse_fps("24000/1001"), 24000.0 / 1001.0)
+    assert fps_close(silly.parse_fps(" 30000 / 1001 "), 30000.0 / 1001.0)
+    assert silly.parse_fps("30") == .Some(30.0)
+    assert silly.parse_fps(" 25 ") == .Some(25.0)
+    assert silly.parse_fps("60/1") == .Some(60.0)
+    assert silly.parse_fps("1/2") == .Some(0.5)
+    assert silly.parse_fps("30.0") == .Some(30.0)
+}
+
+test "parse_fps rejects non-positive numerators and bad denominators" {
+    assert silly.parse_fps("0/1").is_none()
+    assert silly.parse_fps("-30/1").is_none()
+    assert silly.parse_fps("30/0").is_none()
+    assert silly.parse_fps("30/-2").is_none()
+    assert silly.parse_fps("30/abc").is_none()
+    assert silly.parse_fps("30/").is_none()
+    assert silly.parse_fps("/1").is_none()
+    assert silly.parse_fps("").is_none()
+    assert silly.parse_fps("   ").is_none()
+    assert silly.parse_fps("abc").is_none()
+    assert silly.parse_fps("nan").is_none()
+    assert silly.parse_fps("inf").is_none()
+    assert silly.parse_fps("1/2/3").is_none()
+}
+
+test "rotation_degrees prefers side data rotation over tags" {
+    assert silly.rotation_degrees(.None, .None) == 0.0
+    assert silly.rotation_degrees(.Some(90.0), .None) == 90.0
+    assert silly.rotation_degrees(.None, .Some(-90.0)) == -90.0
+    assert silly.rotation_degrees(.Some(-90.0), .Some(90.0)) == -90.0
+    assert silly.rotation_degrees(.Some(270.0), .Some(0.0)) == 270.0
+    assert silly.rotation_degrees(.Some(0.0), .Some(90.0)) == 0.0
+}
+
+test "parse_probe_json reads a landscape video with audio" {
+    let src = r##"{
+        "programs": [],
+        "stream_groups": [],
+        "streams": [
+            {
+                "index": 0,
+                "codec_name": "h264",
+                "codec_long_name": "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+                "profile": "High",
+                "codec_type": "video",
+                "codec_tag_string": "avc1",
+                "width": 1920,
+                "height": 1080,
+                "coded_width": 1920,
+                "coded_height": 1080,
+                "pix_fmt": "yuv420p",
+                "level": 40,
+                "avg_frame_rate": "30000/1001",
+                "r_frame_rate": "30000/1001",
+                "time_base": "1/30000",
+                "disposition": { "default": 1, "timed_thumbnails": 0 },
+                "tags": { "language": "und", "handler_name": "VideoHandler" }
+            },
+            {
+                "index": 1,
+                "codec_name": "aac",
+                "codec_long_name": "AAC (Advanced Audio Coding)",
+                "codec_type": "audio",
+                "sample_fmt": "fltp",
+                "sample_rate": "48000",
+                "channels": 2,
+                "channel_layout": "stereo",
+                "avg_frame_rate": "0/0",
+                "disposition": { "default": 1 }
+            }
+        ],
+        "format": {
+            "filename": "clip.mp4",
+            "nb_streams": 2,
+            "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+            "format_long_name": "QuickTime / MOV",
+            "duration": "12.345000",
+            "size": "12345678",
+            "bit_rate": "8000000",
+            "tags": { "major_brand": "isom", "encoder": "Lavf60.16.100" }
+        }
+    }"##
+    let p = must_probe(src)?
+    assert p.duration_s == 12.345
+    assert p.width == 1920u32 && p.height == 1080u32
+    assert fps_close(.Some(p.fps), 30000.0 / 1001.0)
+    assert p.has_audio
+}
+
+test "parse_probe_json swaps displayed dimensions for quarter-turn side data" {
+    let quarter_turns: [str; 6] = ["-90", "90", "270", "-270", "90.4", "\"-90\""]
+    for rotation in quarter_turns {
+        let p = must_probe(side_rotation_fixture(rotation))?
+        assert p.width == 1080u32 && p.height == 1920u32
+        assert p.duration_s == 5.0
+        assert p.fps == 30.0
+        assert !p.has_audio
+    }
+    let straight: [str; 5] = ["0", "180", "-180", "360", "180.2"]
+    for rotation in straight {
+        let p = must_probe(side_rotation_fixture(rotation))?
+        assert p.width == 1920u32 && p.height == 1080u32
+    }
+}
+
+test "parse_probe_json reads legacy tags rotate strings and numbers" {
+    let string_90 = must_probe(tag_rotate_fixture("\"90\""))?
+    assert string_90.width == 720u32 && string_90.height == 1280u32
+    assert string_90.duration_s == 3.5
+    assert string_90.fps == 25.0
+
+    let number_270 = must_probe(tag_rotate_fixture("270"))?
+    assert number_270.width == 720u32 && number_270.height == 1280u32
+
+    let string_neg = must_probe(tag_rotate_fixture("\"-90\""))?
+    assert string_neg.width == 720u32 && string_neg.height == 1280u32
+
+    let straight = must_probe(tag_rotate_fixture("180"))?
+    assert straight.width == 1280u32 && straight.height == 720u32
+}
+
+test "parse_probe_json prefers side data rotation over tags rotate" {
+    let side_zero = r##"{
+        "format": { "duration": "2.0" },
+        "streams": [{
+            "codec_type": "video",
+            "width": 640,
+            "height": 480,
+            "avg_frame_rate": "30/1",
+            "side_data_list": [{ "rotation": 0 }],
+            "tags": { "rotate": "90" }
+        }]
+    }"##
+    let p = must_probe(side_zero)?
+    assert p.width == 640u32 && p.height == 480u32
+
+    let fallback = r##"{
+        "format": { "duration": "2.0" },
+        "streams": [{
+            "codec_type": "video",
+            "width": 640,
+            "height": 480,
+            "avg_frame_rate": "30/1",
+            "side_data_list": [{ "side_data_type": "Mastering display metadata" }],
+            "tags": { "rotate": "90" }
+        }]
+    }"##
+    let p2 = must_probe(fallback)?
+    assert p2.width == 480u32 && p2.height == 640u32
+
+    let second_entry = r##"{
+        "format": { "duration": "2.0" },
+        "streams": [{
+            "codec_type": "video",
+            "width": 640,
+            "height": 480,
+            "avg_frame_rate": "30/1",
+            "side_data_list": [
+                { "side_data_type": "ReplayGain" },
+                { "side_data_type": "Display Matrix", "rotation": -90 }
+            ]
+        }]
+    }"##
+    let p3 = must_probe(second_entry)?
+    assert p3.width == 480u32 && p3.height == 640u32
+}
+
+test "parse_probe_json tolerates unknown fields and defaults missing fps" {
+    let src = r##"{
+        "format": { "duration": 4.5, "bit_rate": "1000000" },
+        "streams": [{
+            "index": 0,
+            "codec_type": "video",
+            "width": 640,
+            "height": 360,
+            "future_field": { "nested": [1, 2, 3] },
+            "disposition": { "default": 1 }
+        }],
+        "stream_groups": [],
+        "extra_top_level": "ignored"
+    }"##
+    let p = must_probe(src)?
+    assert p.duration_s == 4.5
+    assert p.width == 640u32 && p.height == 360u32
+    assert p.fps == 30.0
+    assert !p.has_audio
+}
+
+test "parse_probe_json defaults unparseable frame rates to 30 fps" {
+    let template = r##"{
+        "format": { "duration": "2.0" },
+        "streams": [{
+            "codec_type": "video",
+            "width": 320,
+            "height": 240,
+            "avg_frame_rate": "__RATE__"
+        }]
+    }"##
+    let bad_rates: [str; 5] = ["0/0", "N/A", "", "30/0", "abc"]
+    for rate in bad_rates {
+        let p = must_probe(template.replace("__RATE__", rate))?
+        assert p.fps == 30.0
+        assert p.width == 320u32 && p.height == 240u32
+    }
+}
+
+test "parse_probe_json accepts string and numeric durations" {
+    let numeric = r##"{
+        "format": { "duration": 5.5 },
+        "streams": [{ "codec_type": "video", "width": 320, "height": 240, "avg_frame_rate": "30" }]
+    }"##
+    let p = must_probe(numeric)?
+    assert p.duration_s == 5.5
+    assert p.fps == 30.0
+
+    let text = r##"{
+        "format": { "duration": "5.5" },
+        "streams": [{ "codec_type": "video", "width": 320, "height": 240, "avg_frame_rate": "24000/1001" }]
+    }"##
+    let p2 = must_probe(text)?
+    assert p2.duration_s == 5.5
+    assert fps_close(.Some(p2.fps), 24000.0 / 1001.0)
+
+    // ffprobe prints pretty JSON followed by a newline.
+    let padded = r##"
+        {
+            "format": { "duration": "1.5" },
+            "streams": [{ "codec_type": "video", "width": 320, "height": 240 }]
+        }
+    "##
+    let p3 = must_probe(padded)?
+    assert p3.duration_s == 1.5
+    assert p3.width == 320u32 && p3.height == 240u32
+    assert p3.fps == 30.0
+}
+
+test "parse_probe_json lets the last video stream win" {
+    let src = r##"{
+        "format": { "duration": "9.0" },
+        "streams": [
+            {
+                "codec_type": "video",
+                "width": 640,
+                "height": 480,
+                "avg_frame_rate": "24/1",
+                "side_data_list": [{ "rotation": 90 }]
+            },
+            { "codec_type": "audio", "channels": 2 },
+            {
+                "codec_type": "video",
+                "width": 1280,
+                "height": 720,
+                "avg_frame_rate": "60/1"
+            }
+        ]
+    }"##
+    let p = must_probe(src)?
+    assert p.width == 1280u32 && p.height == 720u32
+    assert p.fps == 60.0
+    assert p.has_audio
+
+    let rotated_last = r##"{
+        "format": { "duration": "9.0" },
+        "streams": [
+            {
+                "codec_type": "video",
+                "width": 1280,
+                "height": 720,
+                "avg_frame_rate": "30/1"
+            },
+            {
+                "codec_type": "video",
+                "width": 1280,
+                "height": 720,
+                "avg_frame_rate": "30/1",
+                "side_data_list": [{ "rotation": -90 }]
+            }
+        ]
+    }"##
+    let p2 = must_probe(rotated_last)?
+    assert p2.width == 720u32 && p2.height == 1280u32
+
+    let sparse_last = r##"{
+        "format": { "duration": "2.0" },
+        "streams": [
+            {
+                "codec_type": "video",
+                "width": 1280,
+                "height": 720,
+                "avg_frame_rate": "24/1"
+            },
+            { "codec_type": "video" }
+        ]
+    }"##
+    let p3 = must_probe(sparse_last)?
+    assert p3.width == 1280u32 && p3.height == 720u32
+    assert p3.fps == 24.0
+}
+
+test "parse_probe_json rejects malformed or non-object metadata" {
+    assert probe_error_detail("{") == "Invalid metadata."
+    assert probe_error_detail("not json") == "Invalid metadata."
+    assert probe_error_detail("") == "Invalid metadata."
+    assert probe_error_detail(r##"{"format":{"duration":"1.0"}} trailing"##) == "Invalid metadata."
+    assert probe_error_detail("[]") == "Invalid metadata."
+    assert probe_error_detail("\"hello\"") == "Invalid metadata."
+    assert probe_error_detail("42") == "Invalid metadata."
+    assert probe_error_detail("null") == "Invalid metadata."
+    assert probe_error_detail("true") == "Invalid metadata."
+}
+
+test "parse_probe_json requires a positive duration" {
+    assert probe_error_detail(r##"{"streams":[{"codec_type":"video","width":100,"height":100}]}"##) == "No readable video stream."
+    assert probe_error_detail(r##"{"format":{},"streams":[{"codec_type":"video","width":100,"height":100}]}"##) == "No readable video stream."
+    assert probe_error_detail(r##"{"format":{"duration":"0"},"streams":[{"codec_type":"video","width":100,"height":100}]}"##) == "No readable video stream."
+    assert probe_error_detail(r##"{"format":{"duration":"-2.5"},"streams":[{"codec_type":"video","width":100,"height":100}]}"##) == "No readable video stream."
+    assert probe_error_detail(r##"{"format":{"duration":"N/A"},"streams":[{"codec_type":"video","width":100,"height":100}]}"##) == "No readable video stream."
+    assert probe_error_detail(r##"{"format":{"duration":null},"streams":[{"codec_type":"video","width":100,"height":100}]}"##) == "No readable video stream."
+    assert probe_error_detail(r##"{"format":{"duration":0},"streams":[{"codec_type":"video","width":100,"height":100}]}"##) == "No readable video stream."
+    assert probe_error_detail(r##"{"format":{"duration":-1},"streams":[{"codec_type":"video","width":100,"height":100}]}"##) == "No readable video stream."
+}
+
+test "parse_probe_json requires a readable video picture" {
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"}}"##) == "No picture in that file."
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"},"streams":[]}"##) == "No picture in that file."
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"},"streams":[{"codec_type":"audio","sample_rate":"48000"}]}"##) == "No picture in that file."
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"},"streams":{}}"##) == "No picture in that file."
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"},"streams":[{"codec_type":"video","height":1080}]}"##) == "No picture in that file."
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"},"streams":[{"codec_type":"video","width":1920}]}"##) == "No picture in that file."
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"},"streams":[{"codec_type":"video","width":0,"height":1080}]}"##) == "No picture in that file."
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"},"streams":[{"codec_type":"video","width":1920,"height":0}]}"##) == "No picture in that file."
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"},"streams":[{"codec_type":"video","width":-1920,"height":1080}]}"##) == "No picture in that file."
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"},"streams":[{"codec_type":"video","width":1920,"height":-1080}]}"##) == "No picture in that file."
+    assert probe_error_detail(r##"{"format":{"duration":"3.0"},"streams":[{"codec_type":"video","width":"abc","height":1080}]}"##) == "No picture in that file."
+}

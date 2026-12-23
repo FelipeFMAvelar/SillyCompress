@@ -1,0 +1,297 @@
+/// Application shell for SillyCompress: worker wiring, polling timers, and
+/// state transitions between the UI loop and the long-lived worker thread.
+namespace silly.app
+
+/// How long to wait between worker-update polls: responsive while probing,
+/// relaxed while encoding so the UI does not redraw needlessly during a job.
+pub fn poll_interval_ms(s: silly.State) -> i64 {
+    if s.is_probing && !s.is_working { 100i64 } else { 200i64 }
+}
+
+/// Clamp a progress fraction to `[0, 1]`, mapping NaN and negative values to 0.
+pub fn clamp_unit(x: f64) -> f64 {
+    if !(x > 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+pub fn empty_plan() -> silly.Plan {
+    silly.Plan { width: 0, height: 0, fps: 30.0, video_bitrate: 0, audio_bitrate: 0 }
+}
+
+pub fn clear_result(mut s: silly.State) {
+    s.has_result = false
+    s.result_path = ""
+    s.result_name = ""
+    s.result_size = 0
+    s.reduction = 0.0
+    s.result_plan = empty_plan()
+}
+
+pub fn clear_source(mut s: silly.State) {
+    s.has_source = false
+    s.source_path = ""
+    s.source_name = ""
+    s.source_size = 0
+    s.duration_s = 0.0
+    s.width = 0
+    s.height = 0
+    s.fps = 30.0
+    s.has_audio = false
+}
+
+/// `Clear` / `NewVideo`: drop the loaded source and result while preserving the
+/// selected quality mode and dismissing nothing the user still needs to read.
+pub fn clear_all(mut s: silly.State) {
+    clear_source(mut s)
+    clear_result(mut s)
+    s.target_mb = 10.0
+    s.progress = 0.0
+    s.status = ""
+    s.is_working = false
+    s.is_probing = false
+    s.ticking = false
+    s.stop_requested = false
+}
+
+/// Start a probe for `path`. The source stays hidden until `ProbeDone` fills in
+/// the metadata; `is_probing` tells the view to show the reading state.
+pub fn begin_probe(mut s: silly.State, path: str) {
+    clear_source(mut s)
+    clear_result(mut s)
+    s.source_path = path.clone()
+    s.source_name = silly.file_name_of(path)
+    s.target_mb = 10.0
+    s.is_probing = true
+    s.is_working = false
+    s.progress = 0.0
+    s.status = "Reading video…"
+    s.show_error = false
+    s.error_message = ""
+    s.ticking = true
+    s.stop_requested = false
+}
+
+/// Start an encode. The worker's `EncodeStarted` will replace the status with
+/// its per-attempt message.
+pub fn begin_compress(mut s: silly.State) {
+    s.is_working = true
+    s.is_probing = false
+    s.progress = 0.0
+    s.status = "Starting…"
+    clear_result(mut s)
+    s.show_error = false
+    s.error_message = ""
+    s.ticking = true
+    s.stop_requested = false
+}
+
+pub fn apply_target(mut s: silly.State, value: f64) {
+    if !std.f64.is_finite(value) { return }
+    let hi = s.max_slider()
+    s.target_mb = std.f64.clamp(value, 1.0, hi)
+}
+
+pub fn apply_preset(mut s: silly.State, preset: u32) {
+    s.target_mb = preset.to_f64()
+}
+
+pub fn apply_mode(mut s: silly.State, mode: silly.QualityMode) {
+    s.mode = mode
+}
+
+pub fn dismiss_error(mut s: silly.State) {
+    s.show_error = false
+    s.error_message = ""
+}
+
+/// Apply one message from the worker thread to the UI state.
+pub fn apply_update(mut s: silly.State, move u: silly.Update) {
+    match move u {
+        .ProbeDone { probe, size_bytes } => {
+            s.has_source = true
+            s.is_probing = false
+            s.is_working = false
+            s.source_size = size_bytes
+            s.duration_s = probe.duration_s
+            s.width = probe.width
+            s.height = probe.height
+            s.fps = probe.fps
+            s.has_audio = probe.has_audio
+            s.target_mb = silly.initial_target_mb(silly.megabytes(size_bytes))
+            s.status = ""
+            s.progress = 0.0
+            s.show_error = false
+            s.error_message = ""
+            clear_result(mut s)
+            s.stop_requested = false
+        }
+        .ProbeFailed { message } => {
+            clear_source(mut s)
+            clear_result(mut s)
+            s.is_probing = false
+            s.is_working = false
+            s.status = ""
+            s.progress = 0.0
+            s.target_mb = 10.0
+            s.error_message = message
+            s.show_error = true
+            s.stop_requested = false
+        }
+        .EncodeStarted { attempt: _, status } => {
+            s.status = status
+            s.progress = 0.0
+            s.stop_requested = false
+        }
+        .Progress { fraction } => {
+            s.progress = clamp_unit(fraction)
+        }
+        .EncodeDone { result } => {
+            s.is_working = false
+            s.is_probing = false
+            s.progress = 1.0
+            s.status = ""
+            s.has_result = true
+            s.result_path = result.path.clone()
+            s.result_name = silly.file_name_of(result.path)
+            s.result_size = result.size_bytes
+            s.reduction = result.reduction
+            s.result_plan = result.plan
+            s.stop_requested = false
+        }
+        .EncodeFailed { message } => {
+            s.is_working = false
+            s.status = ""
+            s.error_message = message
+            s.show_error = true
+            s.stop_requested = false
+        }
+        .CompressCancelled => {
+            s.is_working = false
+            s.status = ""
+            s.progress = 0.0
+            s.stop_requested = false
+        }
+    }
+    s.ticking = s.is_probing || s.is_working
+}
+
+/// Application entry point. Runs the desktop UI on the main thread and a single
+/// worker thread inside `scope`; shutdown closes the command channel, signals
+/// the stop flag (to abort an active encode), joins the worker, and returns the
+/// UI exit code (0 clean, 2 window open failure).
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+        // The worker resolves tools with Env lookups (`PATH`, etc.). `Env` is not a
+        // shareable service, so hand the worker a snapshot through a channel and
+        // provide it as a plain `Env.Fixed` layer inside the fork.
+        let env_seed = std.sync.Channel.new<std.sys.EnvMap>(1u64)
+        let env_snap = std.sys.Env.snapshot()
+        let _ = env_seed.try_send(env_snap)
+        scope {
+            let stopping = std.sync.Atomic.new<bool>(false)
+            let cmds = std.sync.Channel.new<silly.Cmd>(8u64)
+            let updates = std.sync.Channel.unbounded<silly.Update>()
+            let sink = cmds.sink()
+            let job = fork {
+                let layer: Option<std.sys.EnvMap> = match move env_seed.try_recv() {
+                    .Ok(m) => .Some(m)
+                    .Err(_) => .None
+                }
+                match move layer {
+                    .Some(m) => provide { std.sys.Env.Fixed(move m) } {
+                        silly.run_worker(cmds, updates, stopping)
+                    }
+                    .None => provide { std.sys.Env.Empty } {
+                        silly.run_worker(cmds, updates, stopping)
+                    }
+                }
+            }
+            let code = ui.app.run("SillyCompress", 680.0, 620.0, silly.State {},
+                |s: silly.State, mut v: ui.View<silly.Msg>| silly.draw(s, mut v),
+                |mut s: silly.State, move msg: silly.Msg, mut cmds: ui.Cmds<silly.Msg>| {
+                    match move msg {
+                        .Tick => {
+                            let keep = true
+                            while keep {
+                                let res = move updates.try_recv()
+                                if move res is .Ok(u) {
+                                    apply_update(mut s, move u)
+                                } else {
+                                    keep = false
+                                }
+                            }
+                            if s.ticking {
+                                cmds.after(std.time.millis(poll_interval_ms(s)), .Tick)
+                            }
+                        }
+                        .ChooseFile => {
+                            if !(s.is_working || s.is_probing) {
+                                match silly.pick_video_file() {
+                                    .Some(path) => {
+                                        begin_probe(mut s, path)
+                                        if sink.try_send(silly.Cmd.Probe { path: s.source_path.clone() }) is .Ok(_) {
+                                            cmds.after(std.time.millis(poll_interval_ms(s)), .Tick)
+                                        } else {
+                                            s.is_probing = false
+                                            s.ticking = false
+                                            s.status = ""
+                                            s.error_message = "Couldn't reach the background worker."
+                                            s.show_error = true
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .Clear => {
+                            if !(s.is_working || s.is_probing) { clear_all(mut s) }
+                        }
+                        .NewVideo => {
+                            if !(s.is_working || s.is_probing) { clear_all(mut s) }
+                        }
+                        .SetTarget(value) => {
+                            if !(s.is_working || s.is_probing) { apply_target(mut s, value) }
+                        }
+                        .PickPreset(preset) => {
+                            if !(s.is_working || s.is_probing) { apply_preset(mut s, preset) }
+                        }
+                        .SetMode(mode) => {
+                            if !(s.is_working || s.is_probing) { apply_mode(mut s, mode) }
+                        }
+                        .Compress => {
+                            if s.has_source && !s.is_working && !s.is_probing {
+                                begin_compress(mut s)
+                                let cmd = silly.Cmd.Compress {
+                                    source: s.source_spec()
+                                    target_mb: s.target_mb
+                                    mode: s.mode
+                                }
+                                if sink.try_send(cmd) is .Ok(_) {
+                                    cmds.after(std.time.millis(poll_interval_ms(s)), .Tick)
+                                } else {
+                                    s.is_working = false
+                                    s.ticking = false
+                                    s.status = ""
+                                    s.error_message = "Couldn't reach the background worker."
+                                    s.show_error = true
+                                }
+                            }
+                        }
+                        .Reveal => {
+                            if s.has_result && s.result_path != "" {
+                                silly.reveal(s.result_path)
+                            }
+                        }
+                        .DismissError => dismiss_error(mut s)
+                    }
+                })
+            stopping.store(true, .Release)
+            let _ = sink.try_send(silly.Cmd.Stop)
+            std.sync.Sink.release<silly.Cmd>(move sink)
+            std.tasks.Task.join_ok(move job)
+            std.sync.Channel.release<silly.Cmd>(move cmds)
+            std.sync.Channel.release<silly.Update>(move updates)
+            std.sync.Channel.release<std.sys.EnvMap>(move env_seed)
+            code
+        }
+    }
+}

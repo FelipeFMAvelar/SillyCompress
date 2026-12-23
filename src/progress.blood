@@ -1,0 +1,232 @@
+/// Parsing and scaling of ffmpeg `-progress pipe:1` output.
+namespace silly
+
+/// Parse one line of ffmpeg `-progress pipe:1` output and return the media
+/// time it reports, in seconds. Supports `out_time_us=` / `out_time_ms=`
+/// (both carry microseconds) and `out_time=HH:MM:SS.microseconds`. Unknown,
+/// malformed, `N/A`, and negative values clamp to 0 where numeric.
+pub fn parse_out_time_s(line: str) -> Option<f64> {
+    let text: str = trim_ascii_line(line)
+    if after_prefix(text, "out_time_us=") is .Some(value) {
+        return parse_microseconds(value)
+    }
+    if after_prefix(text, "out_time_ms=") is .Some(value) {
+        return parse_microseconds(value)
+    }
+    if after_prefix(text, "out_time=") is .Some(value) {
+        return parse_clock_time(value)
+    }
+    .None
+}
+
+/// Clamp a progress fraction to `[0, 1]`. NaN maps to 0.
+pub fn clamp_fraction(v: f64) -> f64 {
+    if std.f64.is_nan(v) || v <= 0.0 {
+        0.0
+    } else if v >= 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Fraction of the media encoded so far. Zero when the duration is unusable
+/// or non-finite; otherwise the clamped ratio of elapsed time to duration.
+pub fn fraction_for_duration(out_time_s: f64, duration_s: f64) -> f64 {
+    if !std.f64.is_finite(duration_s) || duration_s <= 0.0 {
+        return 0.0
+    }
+    if std.f64.is_nan(out_time_s) {
+        return 0.0
+    }
+    clamp_fraction(out_time_s / duration_s)
+}
+
+/// Parse a progress line and map its media time to a fraction of the
+/// duration. Returns `None` when the line carries no usable time key.
+pub fn progress_fraction(line: str, duration_s: f64) -> Option<f64> {
+    match parse_out_time_s(line) {
+        .Some(out_time_s) => .Some(fraction_for_duration(out_time_s, duration_s)),
+        .None => .None,
+    }
+}
+
+/// Map a `[0, 1]` fraction into `[base, base + span]`, used for two-pass
+/// progress where pass 1 covers the first slice and pass 2 the rest.
+pub fn scaled_fraction(fraction: f64, base: f64, span: f64) -> f64 {
+    if !std.f64.is_finite(fraction) || !std.f64.is_finite(base) || !std.f64.is_finite(span) {
+        return base
+    }
+    base + clamp_fraction(fraction) * span
+}
+
+priv fn is_trim_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+/// Trim ASCII whitespace and CR/LF from both ends of a line.
+priv fn trim_ascii_line(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    while start < n && is_trim_byte(s.byte(start)) {
+        start += 1
+    }
+    let end: u64 = n
+    while end > start && is_trim_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+priv fn after_prefix(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) {
+        .Some(s[prefix.len()..].clone())
+    } else {
+        .None
+    }
+}
+
+/// Parse a non-empty run of ASCII digits as an unsigned decimal value.
+priv fn parse_digits(s: str) -> Option<f64> {
+    let n: u64 = s.len()
+    if n == 0 {
+        return .None
+    }
+    let value: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        value = value * 10.0 + (b - 48u8).to_f64()
+        i += 1
+    }
+    if std.f64.is_finite(value) {
+        .Some(value)
+    } else {
+        .None
+    }
+}
+
+/// Parse `out_time_us=` / `out_time_ms=` values. ffmpeg reports microseconds
+/// in both fields, so divide by one million.
+priv fn parse_microseconds(s: str) -> Option<f64> {
+    let n: u64 = s.len()
+    if n == 0 {
+        return .None
+    }
+    let negative: bool = s.byte(0) == 45u8
+    let body: str = if negative { s[1..n].clone() } else { s.clone() }
+    let micros: f64 = match parse_digits(body) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if negative {
+        return .Some(0.0)
+    }
+    .Some(micros / 1_000_000.0)
+}
+
+priv fn parse_fractional_digits(s: str) -> Option<f64> {
+    let n: u64 = s.len()
+    if n == 0 {
+        return .None
+    }
+    let num: f64 = 0.0
+    let scale: f64 = 1.0
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        num = num * 10.0 + (b - 48u8).to_f64()
+        scale = scale * 10.0
+        i += 1
+    }
+    let value: f64 = num / scale
+    if std.f64.is_finite(value) {
+        .Some(value)
+    } else {
+        .None
+    }
+}
+
+/// Parse `out_time=HH:MM:SS.microseconds` (with optional fractional seconds).
+priv fn parse_clock_time(s: str) -> Option<f64> {
+    let n: u64 = s.len()
+    if n == 0 {
+        return .None
+    }
+    let negative: bool = s.byte(0) == 45u8
+    let body: str = if negative { s[1..n].clone() } else { s.clone() }
+    let m: u64 = body.len()
+    if m == 0 {
+        return .None
+    }
+
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    let i: u64 = 0
+    while i < m {
+        if body.byte(i) == 58u8 {
+            if c1.is_none() {
+                c1 = .Some(i)
+            } else if c2.is_none() {
+                c2 = .Some(i)
+            } else {
+                return .None
+            }
+        }
+        i += 1
+    }
+    let .Some(first_colon) = c1 else { return .None }
+    let .Some(second_colon) = c2 else { return .None }
+
+    let hours_len: u64 = first_colon
+    let mins_len: u64 = second_colon - first_colon - 1
+    let secs_start: u64 = second_colon + 1
+    let secs_part_len: u64 = m - secs_start
+    if hours_len == 0 || mins_len != 2 || secs_part_len < 2 {
+        return .None
+    }
+
+    let hours: f64 = match parse_digits(body[0..first_colon].clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let mins: f64 = match parse_digits(body[first_colon + 1..second_colon].clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let secs: f64 = match parse_digits(body[secs_start..secs_start + 2].clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if mins >= 60.0 || secs >= 60.0 {
+        return .None
+    }
+
+    let frac: f64 = if secs_part_len > 2 {
+        if body.byte(secs_start + 2) != 46u8 || secs_part_len == 3 {
+            return .None
+        }
+        match parse_fractional_digits(body[secs_start + 3..m].clone()) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    } else {
+        0.0
+    }
+
+    let total: f64 = hours * 3600.0 + mins * 60.0 + secs + frac
+    if !std.f64.is_finite(total) {
+        return .None
+    }
+    if negative {
+        .Some(0.0)
+    } else {
+        .Some(total)
+    }
+}

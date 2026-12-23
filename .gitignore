@@ -1,6 +1,16 @@
 # Build artifacts
+.blood/
+.pgo/
 .build/
+dist/
+SillyCompress
 SillyCompress.app/
+SillyCompress.exe
+SillyCompress-*.tar.gz
+SillyCompress-*.zip
+
+# Object files
+*.o
 
 # macOS
 .DS_Store

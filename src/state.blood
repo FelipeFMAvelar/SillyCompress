@@ -1,0 +1,107 @@
+/// UI state and messages shared between the app shell and the views.
+namespace silly
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Tick
+    ChooseFile
+    Clear
+    SetTarget(f64)
+    PickPreset(u32)
+    SetMode(QualityMode)
+    Compress
+    Reveal
+    NewVideo
+    DismissError
+}
+
+/// All UI state for the single SillyCompress window.
+/// Plain data only (no linear handles) so it can live across UI frames.
+pub struct State {
+    pub has_source: bool = false
+    pub source_path: str = ""
+    pub source_name: str = ""
+    pub source_size: u64 = 0
+    pub duration_s: f64 = 0.0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: f64 = 30.0
+    pub has_audio: bool = false
+
+    pub target_mb: f64 = 10.0
+    pub mode: QualityMode = .Fast
+
+    pub is_working: bool = false
+    pub is_probing: bool = false
+    pub progress: f64 = 0.0
+    pub status: str = ""
+
+    pub show_error: bool = false
+    pub error_message: str = ""
+
+    pub has_result: bool = false
+    pub result_path: str = ""
+    pub result_name: str = ""
+    pub result_size: u64 = 0
+    pub reduction: f64 = 0.0
+    pub result_plan: Plan = Plan { width: 0, height: 0, fps: 30.0, video_bitrate: 0, audio_bitrate: 0 }
+
+    /// Set while a task timer should keep polling worker updates.
+    pub ticking: bool = false
+    /// Set while a compression job is active and cancellation should be honored.
+    pub stop_requested: bool = false
+}
+
+pub fn State.original_mb(s: State) -> f64 {
+    megabytes(s.source_size)
+}
+
+pub fn State.max_mb(s: State) -> f64 {
+    max_target_mb(s.original_mb())
+}
+
+pub fn State.max_slider(s: State) -> f64 {
+    max_slider_mb(s.original_mb())
+}
+
+pub fn State.preset_list(s: State) -> Vec<u32> {
+    presets(s.original_mb())
+}
+
+pub fn State.size_text(s: State) -> str {
+    format_mb(s.original_mb())
+}
+
+pub fn State.duration_text(s: State) -> str {
+    format_duration(s.duration_s)
+}
+
+pub fn State.dimensions_text(s: State) -> str {
+    format_dimensions(s.width, s.height)
+}
+
+/// Planner input without the path (the planner never reads it), avoiding a
+/// per-frame string clone in the UI.
+pub fn State.plan_spec(s: State) -> SourceSpec {
+    SourceSpec {
+        path: ""
+        size_bytes: s.source_size
+        duration_s: s.duration_s
+        width: s.width
+        height: s.height
+        fps: s.fps
+        has_audio: s.has_audio
+    }
+}
+
+pub fn State.source_spec(s: State) -> SourceSpec {
+    SourceSpec {
+        path: s.source_path.clone()
+        size_bytes: s.source_size
+        duration_s: s.duration_s
+        width: s.width
+        height: s.height
+        fps: s.fps
+        has_audio: s.has_audio
+    }
+}

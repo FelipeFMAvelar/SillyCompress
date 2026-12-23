@@ -1,0 +1,115 @@
+/// Bitrate budget and frame planner for SillyCompress.
+namespace silly
+
+/// Work out what the encoder can afford for a target size. A small budget buys
+/// a smaller picture rather than a blurry one: at the bitrates these targets
+/// allow, resolution is worth far more than the pixels kept.
+pub fn plan(source: SourceSpec, target_mb: f64, mode: QualityMode) -> Plan {
+    if source.duration_s <= 0.0 || source.width == 0 || source.height == 0 {
+        return Plan {
+            width: source.width,
+            height: source.height,
+            fps: source.fps,
+            video_bitrate: 0,
+            audio_bitrate: 0,
+        }
+    }
+
+    let target_bytes: u64 = std.f64.max(0.0, target_mb * 1_000_000.0).to_u64()
+
+    // Everything the file may spend, split between sound and picture.
+    let total: f64 = (target_bytes.to_f64() * 8.0) / source.duration_s
+    let audio: f64 = audio_bitrate(total, source.has_audio)
+    let video: f64 = std.f64.max(60_000.0, (total - audio) * mode.safety())
+
+    // Sharing platforms cap at 30 fps, and halving 60 does more for the
+    // picture than it costs in smoothness.
+    let fps: f64 = std.f64.min(if source.fps > 0.0 { source.fps } else { 30.0 }, 30.0)
+
+    // Bits per pixel decides how large the picture can stay.
+    let pixels: f64 = video / (fps * mode.bits_per_pixel())
+    let dims: (u32, u32) = dimensions(source, pixels)
+    Plan {
+        width: dims.0,
+        height: dims.1,
+        fps,
+        video_bitrate: video.to_u64(),
+        audio_bitrate: audio.to_u64(),
+    }
+}
+
+/// Sound gets a fixed slice of the budget: enough to stay clean, small enough
+/// that the picture keeps the rest.
+pub fn audio_bitrate(total_bitrate: f64, has_audio: bool) -> f64 {
+    if !has_audio { return 0.0 }
+    let wanted: f64 = if total_bitrate > 3_000_000.0 {
+        128_000.0
+    } else if total_bitrate > 1_200_000.0 {
+        96_000.0
+    } else {
+        64_000.0
+    }
+    std.f64.min(wanted, total_bitrate * 0.18)
+}
+
+/// Short sides the planner may pick, largest first. Nothing above 1080p:
+/// sharing platforms re-encode larger frames anyway, and the bits are better
+/// spent on the smaller picture.
+pub fn short_sides() -> [u32; 6] {
+    [1080, 720, 540, 480, 360, 240]
+}
+
+/// Pick the largest rung on the short-side ladder that fits the pixel budget,
+/// never upscaling. If not even the smallest rung fits, stay there and let the
+/// retry trim the bitrate, since shrinking further turns the picture to mush.
+pub fn dimensions(source: SourceSpec, pixels: f64) -> (u32, u32) {
+    let short_side: u32 = if source.width < source.height { source.width } else { source.height }
+    let smallest: Option<(u32, u32)> = .None
+    for cap in short_sides() {
+        if cap <= short_side {
+            let denom: f64 = if short_side == 0 { 1.0 } else { short_side.to_f64() }
+            let scale: f64 = cap.to_f64() / denom
+            let width: u32 = even((source.width.to_f64() * scale).round().to_i64())
+            let height: u32 = even((source.height.to_f64() * scale).round().to_i64())
+            smallest = .Some((width, height))
+            if width.to_f64() * height.to_f64() <= pixels {
+                return (width, height)
+            }
+        }
+    }
+    match smallest {
+        .Some((width, height)) => (width, height),
+        .None => (
+            even(source.width.to_f64().to_i64()),
+            even(source.height.to_f64().to_i64()),
+        ),
+    }
+}
+
+/// Round down to an even positive dimension. Zero and negative values clamp
+/// to the smallest valid picture side.
+pub fn even(value: i64) -> u32 {
+    if value <= 2 { return 2 }
+    let v: u64 = value.to_u64()
+    let rounded: u64 = v - (v % 2)
+    if rounded < 2 { 2 } else { rounded.to_u32() }
+}
+
+/// Next retry plan after an overshoot: keep the frame size and trim bitrates by
+/// 0.95 × (target / actual). Refuse when the video bitrate cannot shrink
+/// further (for example, it already sits on the 40 kbps floor).
+pub fn next_attempt(plan: Plan, target_bytes: u64, actual_bytes: u64) -> Option<Plan> {
+    let denom: f64 = std.f64.max(1.0, actual_bytes.to_f64())
+    let factor: f64 = (target_bytes.to_f64() / denom) * 0.95
+    let next: Plan = plan.scaled(factor)
+    if next.video_bitrate < plan.video_bitrate {
+        .Some(next)
+    } else {
+        .None
+    }
+}
+
+/// Maximum encode attempts before giving up on an unreachable target.
+pub fn max_attempts() -> u64 {
+    4
+}

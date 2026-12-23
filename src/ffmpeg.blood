@@ -1,0 +1,206 @@
+/// FFmpeg command builders and process helpers for SillyCompress.
+namespace silly
+
+@derive(Copy, Eq, Show)
+pub enum FastEncoder {
+    VideoToolbox
+    MediaFoundation
+    /// Linux V4L2 memory-to-memory hardware H.264 encoder (Asahi `apple-ave`,
+    /// SoC codecs, etc.); takes NV12 frames.
+    V4L2M2M
+    LibX264Fast
+}
+
+/// Pick the fastest reliable hardware encoder advertised on this platform,
+/// falling back to the fast software x264 preset when unavailable.
+pub fn pick_fast_encoder(os: HostOs, encoders_listing: str) -> FastEncoder {
+    match os {
+        .MacOs => if encoders_listing.contains("h264_videotoolbox") { .VideoToolbox } else { .LibX264Fast },
+        .Windows => if encoders_listing.contains("h264_mf") { .MediaFoundation } else { .LibX264Fast },
+        .Linux => if encoders_listing.contains("h264_v4l2m2m") { .V4L2M2M } else { .LibX264Fast },
+    }
+}
+
+pub fn probe_args(input_path: str) -> Vec<str> {
+    [
+        "-v", "error",
+        "-show_entries", "format=duration:stream=codec_type,width,height,avg_frame_rate:stream_side_data=rotation:stream_tags=rotate",
+        "-of", "json",
+        input_path.clone(),
+    ]
+}
+
+/// Downscale and frame-rate filters the plan asks for, or None when the
+/// source is already small enough and slow enough.
+pub fn filter_chain(source: SourceSpec, plan: Plan) -> Option<str> {
+    let chain: Vec<str> = Vec.new()
+    // Drop frames before scaling: fps only selects frames by timestamp, so the
+    // two commute, but the scaler then runs on 30 fps instead of 60 fps input.
+    if plan.fps + 0.5 < source.fps {
+        let fps_i: u64 = std.f64.round(plan.fps).to_u64()
+        chain.push("fps=${fps_i}")
+    }
+    if plan.width != source.width || plan.height != source.height {
+        chain.push("scale=${plan.width}:${plan.height}:flags=lanczos")
+    }
+    if chain.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(chain, ","))
+    }
+}
+
+pub fn audio_args(plan: Plan) -> Vec<str> {
+    if plan.audio_bitrate > 0 {
+        ["-c:a", "aac", "-b:a", "${plan.audio_bitrate}", "-ac", "2"]
+    } else {
+        ["-an"]
+    }
+}
+
+fn append_all(mut dst: Vec<str>, items: Vec<str>) {
+    for item in items {
+        dst.push(item.clone())
+    }
+}
+
+fn push_common(mut args: Vec<str>, input_path: str, source: SourceSpec, plan: Plan) {
+    append_all(mut args, ["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", input_path.clone()])
+    if filter_chain(source, plan) is .Some(filter) {
+        args.push("-vf")
+        args.push(filter)
+    }
+}
+
+pub fn fast_args(input_path: str, output_path: str, source: SourceSpec, plan: Plan, encoder: FastEncoder) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    push_common(mut args, input_path, source, plan)
+    append_all(mut args, match encoder {
+        .VideoToolbox => [
+            "-c:v", "h264_videotoolbox",
+            "-profile:v", "high",
+            "-b:v", "${plan.video_bitrate}",
+            "-pix_fmt", "yuv420p",
+        ],
+        .LibX264Fast => [
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-profile:v", "high",
+            "-b:v", "${plan.video_bitrate}",
+            "-pix_fmt", "yuv420p",
+        ],
+        .MediaFoundation => [
+            "-c:v", "h264_mf",
+            "-b:v", "${plan.video_bitrate}",
+            "-pix_fmt", "yuv420p",
+        ],
+        .V4L2M2M => [
+            "-c:v", "h264_v4l2m2m",
+            "-b:v", "${plan.video_bitrate}",
+            "-pix_fmt", "nv12",
+        ],
+    })
+    append_all(mut args, audio_args(plan))
+    append_all(mut args, ["-map_metadata", "-1", "-movflags", "+faststart", "-progress", "pipe:1", output_path.clone()])
+    args
+}
+
+/// Sibling base path for libx264 two-pass logs.
+pub fn pass_log_base(output_path: str) -> str {
+    "${output_path}.silly-x264"
+}
+
+pub fn pass1_args(input_path: str, pass_base: str, source: SourceSpec, plan: Plan) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    push_common(mut args, input_path, source, plan)
+    append_all(mut args, [
+        "-c:v", "libx264",
+        "-profile:v", "high",
+        "-b:v", "${plan.video_bitrate}",
+        "-passlogfile", pass_base.clone(),
+        "-preset", "slow",
+        "-pass", "1",
+        "-an",
+        "-f", "null",
+        "-progress", "pipe:1",
+        "-",
+    ])
+    args
+}
+
+pub fn pass2_args(input_path: str, output_path: str, pass_base: str, source: SourceSpec, plan: Plan) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    push_common(mut args, input_path, source, plan)
+    append_all(mut args, [
+        "-c:v", "libx264",
+        "-profile:v", "high",
+        "-b:v", "${plan.video_bitrate}",
+        "-passlogfile", pass_base.clone(),
+        "-preset", "slow",
+        "-pass", "2",
+    ])
+    append_all(mut args, audio_args(plan))
+    append_all(mut args, [
+        "-pix_fmt", "yuv420p",
+        "-map_metadata", "-1",
+        "-movflags", "+faststart",
+        "-progress", "pipe:1",
+        output_path.clone(),
+    ])
+    args
+}
+
+pub fn pass_log_paths(pass_base: str) -> Vec<str> {
+    [
+        "${pass_base}-0.log",
+        "${pass_base}-0.log.mbtree",
+        "${pass_base}.log",
+        "${pass_base}.log.mbtree",
+    ]
+}
+
+/// Build a captured command with stderr discarded, used for short metadata
+/// queries where only stdout matters.
+pub fn make_command(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut cmd, 20_000_000_000u64)
+    cmd
+}
+
+/// Run `ffmpeg -encoders` and return its listing, or `None` when it cannot be read.
+pub fn encoder_listing(ffmpeg: str) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = make_command(ffmpeg, ["-hide_banner", "-encoders"])
+    let result: std.Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => .Err(e),
+    }
+    match result {
+        .Ok(out) => match out.status {
+            .Code { code } if code == 0u8 => .Some(out.stdout),
+            _ => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Whether an `ffmpeg -encoders` listing includes the libx264 encoder.
+pub fn has_libx264(encoders_listing: str) -> bool {
+    encoders_listing.contains("libx264")
+}
+
+pub fn remove_pass_logs(base: str) needs { std.sys.Fs } {
+    for path in pass_log_paths(base) {
+        let _ = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}

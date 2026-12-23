@@ -1,0 +1,189 @@
+/// ffprobe metadata parsing: frame-rate strings, display rotation, and the
+/// JSON probe result used by the planner.
+namespace silly
+
+/// Parse an ffprobe frame rate: a fraction such as "30000/1001" or a plain
+/// number such as "30". Whitespace around the value and the slash is ignored.
+/// Returns `.None` for malformed input, a non-positive numerator, or a
+/// zero/negative denominator.
+pub fn parse_fps(text: str) -> Option<f64> {
+    let parts = text.trim().split("/")
+    if parts.len() == 0 || parts.len() > 2 { return .None }
+    let .Some(numerator) = probe_number_text(parts[0]) else { return .None }
+    if !(numerator > 0.0) || !std.f64.is_finite(numerator) { return .None }
+    if parts.len() == 1 { return .Some(numerator) }
+    let .Some(denominator) = probe_number_text(parts[1]) else { return .None }
+    if !(denominator > 0.0) || !std.f64.is_finite(denominator) { return .None }
+    let rate: f64 = numerator / denominator
+    if std.f64.is_finite(rate) { .Some(rate) } else { .None }
+}
+
+/// Display rotation in degrees. A stream's `side_data_list` rotation takes
+/// precedence over the legacy `tags.rotate` value; no metadata means zero.
+pub fn rotation_degrees(side_rotation: Option<f64>, tag_rotate: Option<f64>) -> f64 {
+    match side_rotation {
+        .Some(degrees) => degrees,
+        .None => match tag_rotate {
+            .Some(degrees) => degrees,
+            .None => 0.0,
+        },
+    }
+}
+
+/// Parse the JSON output of:
+/// `ffprobe -v error -show_entries
+///  format=duration:stream=codec_type,width,height,avg_frame_rate:stream_side_data=rotation:stream_tags=rotate
+///  -of json`.
+///
+/// The last video stream provides the stored picture size, frame rate, and
+/// rotation; any audio stream marks the source as having sound. Rotation
+/// metadata that turns the stored frame sideways is applied to produce the
+/// displayed shape. Missing/unparseable frame rates default to 30 fps.
+pub fn parse_probe_json(json_text: str) -> ProbeResult fails { SillyError } {
+    let root: std.json.Value = try {
+        std.json.Value.parse(json_text)?
+    } catch {
+        std.json.Bad { .. } => fail .ProbeFailed { detail: "Invalid metadata." }
+    }
+    if !root.is_object() {
+        fail .ProbeFailed { detail: "Invalid metadata." }
+    }
+
+    let duration: f64 = match root.get_view("format") {
+        .Some(format) => match format.get_view("duration") {
+            .Some(duration_value) => probe_number(duration_value) ?? 0.0,
+            .None => 0.0,
+        },
+        .None => 0.0,
+    }
+    if !(duration > 0.0) || !std.f64.is_finite(duration) {
+        fail .ProbeFailed { detail: "No readable video stream." }
+    }
+
+    let width: u32 = 0
+    let height: u32 = 0
+    let fps: f64 = 30.0
+    let turn: f64 = 0.0
+    let has_audio: bool = false
+
+    if root.get_view("streams") is .Some(streams) {
+        if streams.is_array() {
+            let count: u64 = streams.len()
+            for i in 0..count {
+                if streams.at_view(i) is .Some(stream) {
+                    if stream.get_view("codec_type") is .Some(kind_value) {
+                        if kind_value.as_str_view() is .Some(kind) {
+                            if kind == "audio" {
+                                has_audio = true
+                            } else if kind == "video" {
+                                if stream.get_view("width") is .Some(width_value) {
+                                    width = probe_dimension(width_value, width)
+                                }
+                                if stream.get_view("height") is .Some(height_value) {
+                                    height = probe_dimension(height_value, height)
+                                }
+                                if stream.get_view("avg_frame_rate") is .Some(rate_value) {
+                                    if rate_value.as_str_view() is .Some(rate_text) {
+                                        if parse_fps(rate_text) is .Some(rate) {
+                                            fps = rate
+                                        }
+                                    }
+                                }
+                                turn = probe_stream_rotation(stream)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if width == 0u32 || height == 0u32 {
+        fail .ProbeFailed { detail: "No picture in that file." }
+    }
+
+    // Phones store portrait clips sideways and mark them with a rotation
+    // matrix; ffmpeg turns them back on decode, so plan the displayed shape
+    // rather than the stored one. A quarter turn swaps the axes.
+    let rounded_degrees: f64 = std.f64.round(turn)
+    if std.f64.rem_euclid(rounded_degrees, 180.0) == 90.0 {
+        let stored_width: u32 = width
+        width = height
+        height = stored_width
+    }
+
+    ProbeResult {
+        duration_s: duration
+        width: width
+        height: height
+        fps: fps
+        has_audio: has_audio
+    }
+}
+
+/// Parse a finite decimal from text, trimming surrounding whitespace.
+priv fn probe_number_text(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(trimmed)?) } catch {
+        std.Malformed { .. } => .None
+    }
+    match parsed {
+        .Some(value) => if std.f64.is_finite(value) { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Read a JSON number or a numeric string, matching ffprobe's mix of typed
+/// numbers and string-encoded values.
+priv fn probe_number(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => probe_number_text(value.text),
+        .Str { value } => probe_number_text(value),
+        _ => .None,
+    }
+}
+
+/// Apply a numeric stream field, truncating toward zero. Missing/unparseable
+/// values keep the prior dimension; non-positive or out-of-range values
+/// become zero so the final picture check rejects them.
+priv fn probe_dimension(v: std.json.Value, previous: u32) -> u32 {
+    match probe_number(v) {
+        .Some(n) => if n > 0.0 && n < 4_294_967_296.0 { n.to_u32() } else { 0u32 },
+        .None => previous,
+    }
+}
+
+/// The selected rotation for a video stream, in degrees.
+priv fn probe_stream_rotation(stream: std.json.Value) -> f64 {
+    rotation_degrees(probe_side_rotation(stream), probe_tag_rotation(stream))
+}
+
+/// First numeric `rotation` in `side_data_list`, if any.
+priv fn probe_side_rotation(stream: std.json.Value) -> Option<f64> {
+    if stream.get_view("side_data_list") is .Some(list) {
+        if list.is_array() {
+            let count: u64 = list.len()
+            for i in 0..count {
+                if list.at_view(i) is .Some(entry) {
+                    if entry.get_view("rotation") is .Some(rotation_value) {
+                        if probe_number(rotation_value) is .Some(degrees) {
+                            return .Some(degrees)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Legacy `tags.rotate` value, if present and numeric.
+priv fn probe_tag_rotation(stream: std.json.Value) -> Option<f64> {
+    if stream.get_view("tags") is .Some(tags) {
+        if tags.get_view("rotate") is .Some(rotate_value) {
+            return probe_number(rotate_value)
+        }
+    }
+    .None
+}

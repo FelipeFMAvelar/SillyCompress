@@ -1,0 +1,586 @@
+/// Pure unit tests for the app shell state transitions and worker updates.
+namespace silly.app_tests
+
+priv fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= 0.000_001
+}
+
+priv fn probe_full() -> silly.ProbeResult {
+    silly.ProbeResult {
+        duration_s: 61.5
+        width: 1920
+        height: 1080
+        fps: 59.94
+        has_audio: true
+    }
+}
+
+priv fn plan_480p() -> silly.Plan {
+    silly.Plan {
+        width: 852
+        height: 480
+        fps: 30.0
+        video_bitrate: 1_194_026
+        audio_bitrate: 96_000
+    }
+}
+
+test "poll cadence is responsive while probing and relaxed while encoding" {
+    let idle = silly.State {}
+    assert silly.app.poll_interval_ms(idle) == 200i64
+    let probing = silly.State { is_probing: true }
+    assert silly.app.poll_interval_ms(probing) == 100i64
+    let working = silly.State { is_working: true }
+    assert silly.app.poll_interval_ms(working) == 200i64
+    let both = silly.State { is_probing: true, is_working: true }
+    assert silly.app.poll_interval_ms(both) == 200i64
+}
+
+test "clamp_unit bounds progress fractions and handles non-finite input" {
+    assert silly.app.clamp_unit(-0.5) == 0.0
+    assert silly.app.clamp_unit(0.0) == 0.0
+    assert silly.app.clamp_unit(0.375) == 0.375
+    assert silly.app.clamp_unit(1.0) == 1.0
+    assert silly.app.clamp_unit(2.0) == 1.0
+    assert silly.app.clamp_unit(std.f64.NAN) == 0.0
+    assert silly.app.clamp_unit(std.f64.INFINITY) == 1.0
+    assert silly.app.clamp_unit(std.f64.NEG_INFINITY) == 0.0
+}
+
+test "empty_plan is a zero-dimension 30 fps default plan" {
+    let p = silly.app.empty_plan()
+    assert p.width == 0
+    assert p.height == 0
+    assert p.fps == 30.0
+    assert p.video_bitrate == 0
+    assert p.audio_bitrate == 0
+}
+
+test "clear_result drops result fields and resets the plan without touching source" {
+    let s = silly.State {}
+    s.has_source = true
+    s.source_path = "/videos/clip.mp4"
+    s.target_mb = 25.0
+    s.mode = .Quality
+    s.has_result = true
+    s.result_path = "/videos/clip_silly_25MB_hq.mp4"
+    s.result_name = "clip_silly_25MB_hq.mp4"
+    s.result_size = 24_800_000
+    s.reduction = 75.2
+    s.result_plan = plan_480p()
+
+    silly.app.clear_result(mut s)
+    assert !s.has_result
+    assert s.result_path == ""
+    assert s.result_name == ""
+    assert s.result_size == 0
+    assert s.reduction == 0.0
+    assert s.result_plan.width == 0
+    assert s.result_plan.height == 0
+    assert s.result_plan.fps == 30.0
+    assert s.result_plan.video_bitrate == 0
+    assert s.result_plan.audio_bitrate == 0
+    assert s.has_source
+    assert s.source_path == "/videos/clip.mp4"
+    assert s.target_mb == 25.0
+    assert s.mode is .Quality
+}
+
+test "clear_source drops source fields and leaves loading flags and mode alone" {
+    let s = silly.State {}
+    s.has_source = true
+    s.source_path = "/videos/clip.mp4"
+    s.source_name = "clip.mp4"
+    s.source_size = 42_000_000
+    s.duration_s = 61.5
+    s.width = 1920
+    s.height = 1080
+    s.fps = 59.94
+    s.has_audio = true
+    s.mode = .Quality
+    s.target_mb = 25.0
+    s.is_working = true
+    s.is_probing = true
+
+    silly.app.clear_source(mut s)
+    assert !s.has_source
+    assert s.source_path == ""
+    assert s.source_name == ""
+    assert s.source_size == 0
+    assert s.duration_s == 0.0
+    assert s.width == 0
+    assert s.height == 0
+    assert s.fps == 30.0
+    assert !s.has_audio
+    assert s.mode is .Quality
+    assert s.target_mb == 25.0
+    assert s.is_working
+    assert s.is_probing
+}
+
+test "clear_all resets source, result, progress, status and target but keeps mode" {
+    let s = silly.State {}
+    s.has_source = true
+    s.source_path = "/videos/clip.mp4"
+    s.source_name = "clip.mp4"
+    s.source_size = 42_000_000
+    s.duration_s = 61.5
+    s.width = 1920
+    s.height = 1080
+    s.fps = 59.94
+    s.has_audio = true
+    s.target_mb = 50.0
+    s.mode = .Quality
+    s.is_working = true
+    s.is_probing = true
+    s.progress = 0.75
+    s.status = "Encoding in quality mode…"
+    s.has_result = true
+    s.result_path = "/videos/clip_silly_50MB_hq.mp4"
+    s.result_name = "clip_silly_50MB_hq.mp4"
+    s.result_size = 49_000_000
+    s.reduction = 3.5
+    s.result_plan = plan_480p()
+    s.ticking = true
+    s.stop_requested = true
+
+    silly.app.clear_all(mut s)
+    assert !s.has_source
+    assert s.source_path == ""
+    assert s.source_name == ""
+    assert s.source_size == 0
+    assert s.duration_s == 0.0
+    assert s.width == 0
+    assert s.height == 0
+    assert s.fps == 30.0
+    assert !s.has_audio
+    assert !s.has_result
+    assert s.result_path == ""
+    assert s.result_name == ""
+    assert s.result_size == 0
+    assert s.reduction == 0.0
+    assert s.result_plan.width == 0
+    assert s.target_mb == 10.0
+    assert s.progress == 0.0
+    assert s.status == ""
+    assert !s.is_working
+    assert !s.is_probing
+    assert !s.ticking
+    assert !s.stop_requested
+    assert s.mode is .Quality
+}
+
+test "begin_probe loads the path, shows reading status, and clears old errors and results" {
+    let s = silly.State {}
+    s.mode = .Quality
+    s.has_source = true
+    s.source_path = "/old.mp4"
+    s.source_name = "old.mp4"
+    s.has_result = true
+    s.result_path = "/old_silly_10MB.mp4"
+    s.result_name = "old_silly_10MB.mp4"
+    s.result_size = 9_000_000
+    s.reduction = 10.0
+    s.result_plan = plan_480p()
+    s.show_error = true
+    s.error_message = "old error"
+    s.progress = 0.4
+    s.stop_requested = true
+
+    silly.app.begin_probe(mut s, "/home/felipe/Videos/My Clip.mp4")
+    assert !s.has_source
+    assert s.source_path == "/home/felipe/Videos/My Clip.mp4"
+    assert s.source_name == "My Clip.mp4"
+    assert s.source_size == 0
+    assert s.duration_s == 0.0
+    assert s.width == 0
+    assert s.height == 0
+    assert s.fps == 30.0
+    assert !s.has_audio
+    assert !s.has_result
+    assert s.result_path == ""
+    assert s.result_name == ""
+    assert s.result_size == 0
+    assert s.reduction == 0.0
+    assert s.target_mb == 10.0
+    assert s.is_probing
+    assert !s.is_working
+    assert s.progress == 0.0
+    assert s.status == "Reading video…"
+    assert !s.show_error
+    assert s.error_message == ""
+    assert s.ticking
+    assert !s.stop_requested
+    assert s.mode is .Quality
+}
+
+test "begin_compress marks work active, clears old results and errors, and preserves source" {
+    let s = silly.State {}
+    s.has_source = true
+    s.source_path = "/videos/clip.mp4"
+    s.source_name = "clip.mp4"
+    s.source_size = 42_000_000
+    s.duration_s = 61.5
+    s.width = 1920
+    s.height = 1080
+    s.fps = 59.94
+    s.has_audio = true
+    s.target_mb = 25.0
+    s.mode = .Quality
+    s.is_probing = true
+    s.progress = 0.4
+    s.has_result = true
+    s.result_path = "/old.mp4"
+    s.result_name = "old.mp4"
+    s.result_size = 123
+    s.reduction = 9.5
+    s.result_plan = plan_480p()
+    s.show_error = true
+    s.error_message = "old error"
+    s.stop_requested = true
+
+    silly.app.begin_compress(mut s)
+    assert s.has_source
+    assert s.source_path == "/videos/clip.mp4"
+    assert s.source_name == "clip.mp4"
+    assert s.source_size == 42_000_000
+    assert s.target_mb == 25.0
+    assert s.mode is .Quality
+    assert s.is_working
+    assert !s.is_probing
+    assert s.progress == 0.0
+    assert s.status == "Starting…"
+    assert !s.has_result
+    assert s.result_path == ""
+    assert s.result_name == ""
+    assert s.result_size == 0
+    assert s.reduction == 0.0
+    assert s.result_plan.width == 0
+    assert !s.show_error
+    assert s.error_message == ""
+    assert s.ticking
+    assert !s.stop_requested
+}
+
+test "apply_target clamps to 1..max_slider for large, small, and missing sources" {
+    let large = silly.State {}
+    large.has_source = true
+    large.source_size = 100_000_000
+    assert large.max_slider() == 99.0
+    silly.app.apply_target(mut large, -5.0)
+    assert large.target_mb == 1.0
+    silly.app.apply_target(mut large, 50.5)
+    assert large.target_mb == 50.5
+    silly.app.apply_target(mut large, 200.0)
+    assert large.target_mb == 99.0
+    silly.app.apply_target(mut large, std.f64.NAN)
+    assert large.target_mb == 99.0
+    silly.app.apply_target(mut large, std.f64.INFINITY)
+    assert large.target_mb == 99.0
+
+    let small = silly.State {}
+    small.has_source = true
+    small.source_size = 5_000_000
+    assert small.max_slider() == 20.0
+    silly.app.apply_target(mut small, 30.0)
+    assert small.target_mb == 20.0
+    silly.app.apply_target(mut small, 0.25)
+    assert small.target_mb == 1.0
+
+    let none = silly.State {}
+    assert none.max_slider() == 20.0
+    silly.app.apply_target(mut none, 25.0)
+    assert none.target_mb == 20.0
+    silly.app.apply_target(mut none, 15.0)
+    assert none.target_mb == 15.0
+}
+
+test "apply_preset, apply_mode and dismiss_error update only their own fields" {
+    let s = silly.State {}
+    s.has_result = true
+    s.result_path = "/videos/clip_silly_10MB.mp4"
+    s.target_mb = 10.0
+    s.mode = .Fast
+
+    silly.app.apply_preset(mut s, 16)
+    assert s.target_mb == 16.0
+    silly.app.apply_preset(mut s, 50)
+    assert s.target_mb == 50.0
+
+    silly.app.apply_mode(mut s, .Quality)
+    assert s.mode is .Quality
+    silly.app.apply_mode(mut s, .Fast)
+    assert s.mode is .Fast
+
+    s.show_error = true
+    s.error_message = "Couldn't read that video: bad"
+    silly.app.dismiss_error(mut s)
+    assert !s.show_error
+    assert s.error_message == ""
+    assert s.target_mb == 50.0
+    assert s.has_result
+    assert s.result_path == "/videos/clip_silly_10MB.mp4"
+}
+
+test "ProbeDone fills source metadata, clears prior result, and chooses initial target" {
+    let s = silly.State {}
+    silly.app.begin_probe(mut s, "/videos/My Clip.mov")
+    // Even if a stale result lingers, ProbeDone clears it.
+    s.has_result = true
+    s.result_path = "/stale.mp4"
+    s.result_name = "stale.mp4"
+    s.result_size = 99
+    s.reduction = 50.0
+    s.result_plan = plan_480p()
+    s.progress = 0.3
+    s.stop_requested = true
+
+    silly.app.apply_update(mut s, silly.Update.ProbeDone {
+        probe: probe_full()
+        size_bytes: 50_000_000
+    })
+    assert s.has_source
+    assert s.source_path == "/videos/My Clip.mov"
+    assert s.source_name == "My Clip.mov"
+    assert s.source_size == 50_000_000
+    assert s.duration_s == 61.5
+    assert s.width == 1920
+    assert s.height == 1080
+    assert s.fps == 59.94
+    assert s.has_audio
+    assert near(s.target_mb, 10.0)
+    assert s.status == ""
+    assert s.progress == 0.0
+    assert !s.show_error
+    assert s.error_message == ""
+    assert !s.has_result
+    assert s.result_path == ""
+    assert s.result_name == ""
+    assert s.result_size == 0
+    assert s.reduction == 0.0
+    assert s.result_plan.width == 0
+    assert !s.is_probing
+    assert !s.is_working
+    assert !s.ticking
+    assert !s.stop_requested
+
+    let tiny = silly.State {}
+    silly.app.begin_probe(mut tiny, "/videos/small.mp4")
+    silly.app.apply_update(mut tiny, silly.Update.ProbeDone {
+        probe: silly.ProbeResult { duration_s: 3.0, width: 640, height: 360, fps: 24.0, has_audio: false }
+        size_bytes: 3_000_000
+    })
+    assert tiny.has_source
+    assert !tiny.has_audio
+    assert tiny.fps == 24.0
+    assert tiny.target_mb == 2.0
+    assert !tiny.ticking
+
+    let sub_mb = silly.State {}
+    silly.app.begin_probe(mut sub_mb, "/videos/tiny.mp4")
+    silly.app.apply_update(mut sub_mb, silly.Update.ProbeDone {
+        probe: silly.ProbeResult { duration_s: 1.0, width: 320, height: 240, fps: 15.0, has_audio: false }
+        size_bytes: 500_000
+    })
+    assert sub_mb.source_size == 500_000
+    assert sub_mb.target_mb == 1.0
+}
+
+test "ProbeFailed clears the pending source and surfaces the error without ticking" {
+    let s = silly.State {}
+    silly.app.begin_probe(mut s, "/videos/bad.mp4")
+    s.has_result = true
+    s.result_path = "/old.mp4"
+    s.result_name = "old.mp4"
+    s.result_size = 123
+    s.reduction = 9.5
+    s.result_plan = plan_480p()
+    s.progress = 0.2
+
+    silly.app.apply_update(mut s, silly.Update.ProbeFailed {
+        message: "Couldn't read that video: Invalid data found when processing input"
+    })
+    assert !s.has_source
+    assert s.source_path == ""
+    assert s.source_name == ""
+    assert s.source_size == 0
+    assert s.duration_s == 0.0
+    assert s.width == 0
+    assert s.height == 0
+    assert s.fps == 30.0
+    assert !s.has_audio
+    assert !s.is_probing
+    assert !s.is_working
+    assert s.status == ""
+    assert s.progress == 0.0
+    assert s.target_mb == 10.0
+    assert !s.ticking
+    assert !s.stop_requested
+    assert s.show_error
+    assert s.error_message == "Couldn't read that video: Invalid data found when processing input"
+    assert !s.has_result
+    assert s.result_path == ""
+    assert s.result_name == ""
+    assert s.result_size == 0
+    assert s.reduction == 0.0
+    assert s.result_plan.width == 0
+}
+
+test "EncodeStarted updates status, resets progress and clears stop_requested" {
+    let s = silly.State {}
+    silly.app.begin_compress(mut s)
+    s.progress = 0.5
+    s.stop_requested = true
+
+    silly.app.apply_update(mut s, silly.Update.EncodeStarted {
+        attempt: 2
+        status: "Encoding quickly…"
+    })
+    assert s.status == "Encoding quickly…"
+    assert s.progress == 0.0
+    assert !s.stop_requested
+    assert s.is_working
+    assert s.ticking
+}
+
+test "encode update sequence moves from progress through EncodeDone" {
+    let s = silly.State {}
+    silly.app.begin_probe(mut s, "/videos/Clip.mp4")
+    silly.app.apply_update(mut s, silly.Update.ProbeDone {
+        probe: probe_full()
+        size_bytes: 100_000_000
+    })
+    assert s.has_source
+    assert !s.ticking
+    s.target_mb = 25.0
+    s.mode = .Quality
+
+    silly.app.begin_compress(mut s)
+    assert s.is_working
+    assert !s.is_probing
+    assert s.progress == 0.0
+    assert s.status == "Starting…"
+    assert s.ticking
+    assert !s.has_result
+
+    silly.app.apply_update(mut s, silly.Update.EncodeStarted {
+        attempt: 1
+        status: "Encoding in quality mode…"
+    })
+    assert s.status == "Encoding in quality mode…"
+    assert s.progress == 0.0
+    assert s.is_working
+    assert s.ticking
+
+    silly.app.apply_update(mut s, silly.Update.Progress { fraction: 0.35 })
+    assert s.progress == 0.35
+    assert s.is_working
+    assert s.ticking
+
+    silly.app.apply_update(mut s, silly.Update.Progress { fraction: 1.7 })
+    assert s.progress == 1.0
+    silly.app.apply_update(mut s, silly.Update.Progress { fraction: -0.2 })
+    assert s.progress == 0.0
+    silly.app.apply_update(mut s, silly.Update.Progress { fraction: std.f64.NAN })
+    assert s.progress == 0.0
+
+    let p = plan_480p()
+    silly.app.apply_update(mut s, silly.Update.EncodeDone {
+        result: silly.CompressResult {
+            path: "/videos/Clip_silly_25MB_hq.mp4"
+            size_bytes: 24_800_000
+            reduction: 75.2
+            plan: p
+        }
+    })
+    assert !s.is_working
+    assert !s.is_probing
+    assert s.progress == 1.0
+    assert s.status == ""
+    assert !s.ticking
+    assert !s.stop_requested
+    assert s.has_result
+    assert s.result_path == "/videos/Clip_silly_25MB_hq.mp4"
+    assert s.result_name == "Clip_silly_25MB_hq.mp4"
+    assert s.result_size == 24_800_000
+    assert s.reduction == 75.2
+    assert s.result_plan.width == 852
+    assert s.result_plan.height == 480
+    assert s.result_plan.fps == 30.0
+    assert s.result_plan.video_bitrate == 1_194_026
+    assert s.result_plan.audio_bitrate == 96_000
+    assert s.has_source
+    assert s.source_path == "/videos/Clip.mp4"
+    assert s.target_mb == 25.0
+    assert s.mode is .Quality
+}
+
+test "EncodeDone derives the result file name from nested and Windows paths" {
+    let s = silly.State {}
+    silly.app.begin_compress(mut s)
+    silly.app.apply_update(mut s, silly.Update.EncodeDone {
+        result: silly.CompressResult {
+            path: "/tmp/out/final.mp4"
+            size_bytes: 1_000_000
+            reduction: 12.5
+            plan: plan_480p()
+        }
+    })
+    assert s.result_name == "final.mp4"
+    assert s.has_result
+
+    let w = silly.State {}
+    silly.app.begin_compress(mut w)
+    silly.app.apply_update(mut w, silly.Update.EncodeDone {
+        result: silly.CompressResult {
+            path: r#"C:\Users\Felipe\Videos\clip.mp4"#
+            size_bytes: 2_000_000
+            reduction: 20.0
+            plan: plan_480p()
+        }
+    })
+    assert w.result_path == r#"C:\Users\Felipe\Videos\clip.mp4"#
+    assert w.result_name == "clip.mp4"
+}
+
+test "EncodeFailed stops work, surfaces the error, and preserves progress" {
+    let s = silly.State {}
+    silly.app.begin_compress(mut s)
+    silly.app.apply_update(mut s, silly.Update.EncodeStarted {
+        attempt: 0
+        status: "Encoding quickly…"
+    })
+    silly.app.apply_update(mut s, silly.Update.Progress { fraction: 0.6 })
+    s.stop_requested = true
+
+    silly.app.apply_update(mut s, silly.Update.EncodeFailed {
+        message: "Encoding failed: ffmpeg exited with status 1."
+    })
+    assert !s.is_working
+    assert !s.is_probing
+    assert s.status == ""
+    assert s.progress == 0.6
+    assert !s.ticking
+    assert !s.stop_requested
+    assert s.show_error
+    assert s.error_message == "Encoding failed: ffmpeg exited with status 1."
+    assert !s.has_result
+}
+
+test "CompressCancelled stops work and resets progress without showing an error" {
+    let s = silly.State {}
+    silly.app.begin_compress(mut s)
+    s.progress = 0.7
+    s.stop_requested = true
+
+    silly.app.apply_update(mut s, silly.Update.CompressCancelled)
+    assert !s.is_working
+    assert !s.is_probing
+    assert s.status == ""
+    assert s.progress == 0.0
+    assert !s.ticking
+    assert !s.stop_requested
+    assert !s.show_error
+    assert s.error_message == ""
+    assert !s.has_result
+}

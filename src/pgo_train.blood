@@ -1,0 +1,181 @@
+/// Deterministic PGO training workload: exercises the app's hot Blood paths
+/// (planner, parsers, arg builders, state transitions, and every UI state) so
+/// `--pgo use` has branch/edge counts for the real UI and logic code.
+namespace silly.pgo_train
+
+priv fn sample_source(w: u32, h: u32, duration_s: f64, fps: f64, has_audio: bool) -> silly.SourceSpec {
+    silly.SourceSpec {
+        path: "/tmp/silly-pgo-sample.mp4"
+        size_bytes: 46_100_000
+        duration_s
+        width: w
+        height: h
+        fps
+        has_audio
+    }
+}
+
+priv fn sample_plan() -> silly.Plan {
+    silly.Plan {
+        width: 720
+        height: 1280
+        fps: 30.0
+        video_bitrate: 1_103_682
+        audio_bitrate: 96_000
+    }
+}
+
+priv fn sample_loaded() -> silly.State {
+    silly.State {
+        has_source: true
+        source_path: "/tmp/silly-pgo-sample.webm"
+        source_name: "silly-pgo-sample.webm"
+        source_size: 46_100_000
+        duration_s: 121.0
+        width: 1080
+        height: 1920
+        fps: 30.0
+        has_audio: true
+        target_mb: 20.0
+        mode: .Fast
+    }
+}
+
+priv fn exercise_ui(state: silly.State) {
+    let w = ui.Scene.open<silly.Msg>(64, 680.0, 620.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(state, mut sh, text, silly.draw)
+}
+
+priv fn exercise_workload() {
+    let fast = silly.QualityMode.Fast
+    let quality = silly.QualityMode.Quality
+    let source = sample_source(1080, 1920, 121.0, 30.0, true)
+    let source_60 = sample_source(1920, 1080, 60.0, 60.0, true)
+    let silent = sample_source(1920, 1080, 60.0, 60.0, false)
+    let tiny = sample_source(320, 180, 10.0, 30.0, true)
+
+    for _i in 0..200u64 {
+        let p1 = silly.plan(source, 20.0, fast)
+        let p2 = silly.plan(source, 20.0, quality)
+        let p3 = silly.plan(source_60, 10.0, fast)
+        let p4 = silly.plan(silent, 10.0, quality)
+        let p5 = silly.plan(tiny, 1.0, fast)
+        let _ = silly.filter_chain(source, p1)
+        let _ = silly.filter_chain(source_60, p3)
+        let _ = silly.next_attempt(p1, 20_000_000, 22_000_000)
+        let _ = silly.fast_args(source.path, "/tmp/out.mp4", source, p1, .LibX264Fast)
+        let _ = silly.fast_args(source.path, "/tmp/out.mp4", source, p1, .VideoToolbox)
+        let _ = silly.fast_args(source.path, "/tmp/out.mp4", source, p1, .MediaFoundation)
+        let base = silly.pass_log_base("/tmp/out.mp4")
+        let _ = silly.pass1_args(source.path, base, source, p2)
+        let _ = silly.pass2_args(source.path, "/tmp/out.mp4", base, source, p2)
+        let _ = p4.width + p5.height + p2.video_bitrate.to_u32() + p3.audio_bitrate.to_u32()
+    }
+
+    let fixture = r#"{"format":{"duration":"121.016000"},"streams":[{"codec_type":"video","width":1080,"height":1920,"avg_frame_rate":"30/1","side_data_list":[{"rotation":-90}],"tags":{"rotate":"90"}},{"codec_type":"audio"}]}"#
+    for _i in 0..200u64 {
+        let probe = silly.parse_probe_json(fixture) ?? silly.ProbeResult { duration_s: 0.0, width: 0, height: 0, fps: 30.0, has_audio: false }
+        let _ = probe.width + probe.height + probe.fps.to_u32()
+        let _ = silly.parse_out_time_s("out_time_us=1234567")
+        let _ = silly.progress_fraction("out_time_ms=2500000", 121.0)
+        let _ = silly.scaled_fraction(0.5, 0.2, 0.8)
+        let _ = silly.output_path("/tmp/clip.webm", 20.0, fast)
+        let _ = silly.format_mb(silly.megabytes(46_100_000))
+        let _ = silly.presets(46.1)
+        let _ = silly.initial_target_mb(46.1)
+        let _ = silly.picker_specs(silly.host_os())
+        let _ = silly.reveal_argv("/tmp/out.mp4", .MacOs)
+        let _ = silly.reveal_argv("/tmp/out.mp4", .Windows)
+        let _ = silly.reveal_argv("/tmp/out.mp4", .Linux)
+        let _ = silly.pick_fast_encoder(.MacOs, " V....D libx264 h264_videotoolbox")
+        let _ = silly.pick_fast_encoder(.Windows, " V....D h264_mf libx264")
+        let _ = silly.pick_fast_encoder(.Linux, " V....D libx264")
+    }
+
+    let loaded = sample_loaded()
+    let working = silly.State {
+        has_source: true
+        source_path: "/tmp/silly-pgo-sample.webm"
+        source_name: "silly-pgo-sample.webm"
+        source_size: 46_100_000
+        duration_s: 121.0
+        width: 1080
+        height: 1920
+        fps: 30.0
+        has_audio: true
+        target_mb: 20.0
+        mode: .Fast
+        is_working: true
+        progress: 0.42
+        status: "Encoding quickly…"
+        ticking: true
+    }
+    let result = silly.State {
+        has_source: true
+        source_path: "/tmp/silly-pgo-sample.webm"
+        source_name: "silly-pgo-sample.webm"
+        source_size: 46_100_000
+        duration_s: 121.0
+        width: 1080
+        height: 1920
+        fps: 30.0
+        has_audio: true
+        target_mb: 20.0
+        mode: .Quality
+        has_result: true
+        result_path: "/tmp/silly-pgo-sample_silly_20MB_hq.mp4"
+        result_name: "silly-pgo-sample_silly_20MB_hq.mp4"
+        result_size: 19_800_000
+        reduction: 57.0
+        result_plan: sample_plan()
+    }
+    let error = silly.State {
+        has_source: true
+        source_path: "/tmp/silly-pgo-sample.webm"
+        source_name: "silly-pgo-sample.webm"
+        source_size: 46_100_000
+        duration_s: 121.0
+        width: 1080
+        height: 1920
+        fps: 30.0
+        target_mb: 20.0
+        mode: .Fast
+        show_error: true
+        error_message: "Encoding failed: encoder exited with status 1"
+    }
+    let probing = silly.State { is_probing: true, status: "Reading video…" }
+    for _i in 0..40u64 {
+        exercise_ui(silly.State {})
+        exercise_ui(probing)
+        exercise_ui(loaded)
+        exercise_ui(working)
+        exercise_ui(result)
+        exercise_ui(error)
+        exercise_ui(silly.State { has_source: true, source_path: "/tmp/clip.mp4", source_name: "clip.mp4", source_size: 4_500_000, duration_s: 12.0, width: 640, height: 360, fps: 24.0, target_mb: 2.0 })
+    }
+
+    // State-transition helpers and worker updates.
+    for _i in 0..100u64 {
+        let s = silly.State {}
+        silly.app.begin_probe(mut s, "/tmp/clip.webm")
+        silly.app.apply_update(mut s, .ProbeDone { probe: silly.ProbeResult { duration_s: 121.0, width: 1080, height: 1920, fps: 30.0, has_audio: true }, size_bytes: 46_100_000 })
+        silly.app.apply_target(mut s, 20.0)
+        silly.app.apply_preset(mut s, 20)
+        silly.app.apply_mode(mut s, .Quality)
+        silly.app.begin_compress(mut s)
+        silly.app.apply_update(mut s, .EncodeStarted { attempt: 0, status: "Encoding in quality mode…" })
+        silly.app.apply_update(mut s, .Progress { fraction: 0.5 })
+        silly.app.apply_update(mut s, .EncodeDone { result: silly.CompressResult { path: "/tmp/x.mp4", size_bytes: 19_800_000, reduction: 57.0, plan: sample_plan() } })
+        silly.app.dismiss_error(mut s)
+        silly.app.clear_all(mut s)
+        let _ = silly.app.poll_interval_ms(s)
+    }
+}
+
+pub fn main() -> u8 {
+    exercise_workload()
+    0u8
+}

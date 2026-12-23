@@ -1,0 +1,322 @@
+/// Unit tests for the bitrate budget, frame ladder, and retry planner.
+namespace silly.planner_tests
+
+priv fn near(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn approx(a: f64, b: f64) -> bool {
+    near(a, b, 0.001)
+}
+
+priv fn source(width: u32, height: u32, duration_s: f64, fps: f64, has_audio: bool) -> silly.SourceSpec {
+    silly.SourceSpec {
+        path: "clip.mp4",
+        size_bytes: 100_000_000,
+        duration_s,
+        width,
+        height,
+        fps,
+        has_audio,
+    }
+}
+
+test "README 60s 1080p 10MB fast plan matches bitrate and frame math" {
+    // total = 10,000,000 * 8 / 60 = 1,333,333.33 bps
+    // audio = min(96,000, total * 0.18) = 96,000
+    // video = (total - 96,000) * 0.90 = 1,113,600
+    // fps = min(60, 30) = 30
+    // pixels = 1,113,600 / (30 * 0.035) = 1,060,571.43
+    // ladder: 1080p (2,073,600) exceeds the budget; 720p (1,280 * 720 =
+    // 921,600) is the first rung that fits.
+    let p = silly.plan(source(1920, 1080, 60.0, 60.0, true), 10.0, .Fast)
+    assert p.fps == 30.0
+    assert p.width == 1280
+    assert p.height == 720
+    assert p.video_bitrate == 1_113_600
+    assert p.audio_bitrate == 96_000
+}
+
+test "README 60s 1080p 10MB quality plan matches bitrate and frame math" {
+    // video = (1,333,333.33 - 96,000) * 0.965 = 1,194,026.67 -> 1,194,026
+    // pixels = 1,194,026.67 / (30 * 0.03) = 1,326,696.30
+    // 1080p exceeds it; 720p is 1,280 * 720 = 921,600 <= budget, so Quality
+    // lands at 720p.
+    let p = silly.plan(source(1920, 1080, 60.0, 60.0, true), 10.0, .Quality)
+    assert p.fps == 30.0
+    assert p.width == 1280
+    assert p.height == 720
+    assert p.video_bitrate == 1_194_026
+    assert p.audio_bitrate == 96_000
+}
+
+test "sources smaller than the ladder still plan even dimensions" {
+    let odd = source(321, 181, 10.0, 30.0, true)
+    let dims = silly.dimensions(odd, 1.0)
+    assert dims.0 == 320
+    assert dims.1 == 180
+}
+
+test "short side ladder is 1080 down to 240" {
+    let sides = silly.short_sides()
+    assert sides[0] == 1080
+    assert sides[1] == 720
+    assert sides[2] == 540
+    assert sides[3] == 480
+    assert sides[4] == 360
+    assert sides[5] == 240
+}
+
+test "audio bitrate tiers and 18 percent cap" {
+    assert silly.audio_bitrate(4_000_000.0, true) == 128_000.0
+    assert silly.audio_bitrate(3_000_001.0, true) == 128_000.0
+    assert silly.audio_bitrate(3_000_000.0, true) == 96_000.0
+    assert silly.audio_bitrate(1_200_001.0, true) == 96_000.0
+    assert silly.audio_bitrate(1_200_000.0, true) == 64_000.0
+    assert silly.audio_bitrate(700_000.0, true) == 64_000.0
+    // Below the 64 kbps tier's saturation point, the 18% cap takes over.
+    assert approx(silly.audio_bitrate(300_000.0, true), 54_000.0)
+    assert approx(silly.audio_bitrate(100_000.0, true), 18_000.0)
+    assert silly.audio_bitrate(0.0, true) == 0.0
+}
+
+test "no audio means zero audio bitrate and all budget to video" {
+    assert silly.audio_bitrate(4_000_000.0, false) == 0.0
+    assert silly.audio_bitrate(0.0, false) == 0.0
+    let p = silly.plan(source(1920, 1080, 60.0, 60.0, false), 10.0, .Fast)
+    assert p.audio_bitrate == 0
+    assert p.video_bitrate == 1_200_000
+    assert p.fps == 30.0
+    assert p.width == 1280
+    assert p.height == 720
+}
+
+test "fps already at 24 stays 24 and 60fps becomes 30" {
+    let p24 = silly.plan(source(640, 360, 10.0, 24.0, true), 2.0, .Fast)
+    assert p24.fps == 24.0
+    assert p24.video_bitrate == 1_353_600
+    assert p24.audio_bitrate == 96_000
+    assert p24.width == 640
+    assert p24.height == 360
+
+    let p60 = silly.plan(source(1920, 1080, 60.0, 60.0, true), 10.0, .Fast)
+    assert p60.fps == 30.0
+}
+
+test "non-positive fps falls back to 30" {
+    let zero = silly.plan(source(640, 360, 10.0, 0.0, true), 2.0, .Fast)
+    assert zero.fps == 30.0
+    let negative = silly.plan(source(640, 360, 10.0, -5.0, true), 2.0, .Fast)
+    assert negative.fps == 30.0
+}
+
+test "never upscales a small source" {
+    let small = silly.plan(source(320, 180, 10.0, 30.0, true), 1.0, .Fast)
+    assert small.width == 320
+    assert small.height == 180
+    assert small.video_bitrate == 662_400
+    assert small.audio_bitrate == 64_000
+
+    let big_budget = silly.plan(source(640, 360, 10.0, 30.0, true), 100.0, .Fast)
+    assert big_budget.width == 640
+    assert big_budget.height == 360
+}
+
+test "never goes above 1080p short side" {
+    let p = silly.plan(source(3840, 2160, 10.0, 60.0, true), 100.0, .Fast)
+    assert p.width == 1920
+    assert p.height == 1080
+    assert p.fps == 30.0
+}
+
+test "portrait source keeps its orientation on the ladder" {
+    let p = silly.plan(source(1080, 1920, 30.0, 30.0, true), 5.0, .Fast)
+    assert p.width == 720
+    assert p.height == 1280
+    assert p.video_bitrate == 1_113_600
+    assert p.audio_bitrate == 96_000
+}
+
+test "even helper clamps zero and negative sides" {
+    assert silly.even(1921) == 1920
+    assert silly.even(853) == 852
+    assert silly.even(3) == 2
+    assert silly.even(2) == 2
+    assert silly.even(1) == 2
+    assert silly.even(0) == 2
+    assert silly.even(-5) == 2
+}
+
+test "dimensions picks the first fitting rung and falls back to the smallest" {
+    let src = source(1920, 1080, 60.0, 30.0, true)
+    let fit = silly.dimensions(src, 230_400.0)
+    assert fit.0 == 640
+    assert fit.1 == 360
+
+    let tiny = silly.dimensions(src, 1.0)
+    assert tiny.0 == 426
+    assert tiny.1 == 240
+
+    let none = silly.dimensions(source(320, 180, 10.0, 30.0, true), 1.0)
+    assert none.0 == 320
+    assert none.1 == 180
+}
+
+test "planned dimensions are even" {
+    let p = silly.plan(source(1920, 1080, 60.0, 60.0, true), 10.0, .Quality)
+    assert p.width == 1280
+    assert p.height == 720
+    assert p.width % 2 == 0
+    assert p.height % 2 == 0
+}
+
+test "zero duration, negative duration, and zero dimensions are guarded" {
+    let zero = silly.plan(source(1920, 1080, 0.0, 60.0, true), 10.0, .Fast)
+    assert zero.width == 1920
+    assert zero.height == 1080
+    assert zero.fps == 60.0
+    assert zero.video_bitrate == 0
+    assert zero.audio_bitrate == 0
+
+    let negative = silly.plan(source(1920, 1080, -3.0, 24.0, true), 10.0, .Quality)
+    assert negative.width == 1920
+    assert negative.height == 1080
+    assert negative.fps == 24.0
+    assert negative.video_bitrate == 0
+    assert negative.audio_bitrate == 0
+
+    let no_width = silly.plan(source(0, 1080, 60.0, 30.0, true), 10.0, .Fast)
+    assert no_width.width == 0
+    assert no_width.height == 1080
+    assert no_width.fps == 30.0
+    assert no_width.video_bitrate == 0
+    assert no_width.audio_bitrate == 0
+
+    let no_height = silly.plan(source(1920, 0, 60.0, 30.0, false), 10.0, .Fast)
+    assert no_height.width == 1920
+    assert no_height.height == 0
+    assert no_height.fps == 30.0
+    assert no_height.video_bitrate == 0
+    assert no_height.audio_bitrate == 0
+}
+
+test "tiny target floors video at 60 kbps and uses the smallest rung" {
+    let p = silly.plan(source(1920, 1080, 60.0, 60.0, true), 0.0, .Fast)
+    assert p.video_bitrate == 60_000
+    assert p.audio_bitrate == 0
+    assert p.fps == 30.0
+    assert p.width == 426
+    assert p.height == 240
+}
+
+test "max attempts is four" {
+    assert silly.max_attempts() == 4
+}
+
+test "next attempt trims video and audio by 0.95 times target over actual" {
+    let p = silly.Plan {
+        width: 640,
+        height: 360,
+        fps: 30.0,
+        video_bitrate: 1_000_000,
+        audio_bitrate: 96_000,
+    }
+    match silly.next_attempt(p, 10_000_000, 12_000_000) {
+        .Some(n) => {
+            assert n.width == 640
+            assert n.height == 360
+            assert n.fps == 30.0
+            assert n.video_bitrate == 791_666
+            assert n.audio_bitrate == 76_000
+        }
+        .None => assert false
+    }
+}
+
+test "next attempt refuses when bitrate cannot shrink or target is already met" {
+    let at_floor = silly.Plan {
+        width: 640,
+        height: 360,
+        fps: 30.0,
+        video_bitrate: 40_000,
+        audio_bitrate: 32_000,
+    }
+    assert silly.next_attempt(at_floor, 10_000_000, 20_000_000).is_none()
+
+    let under_budget = silly.Plan {
+        width: 640,
+        height: 360,
+        fps: 30.0,
+        video_bitrate: 1_000_000,
+        audio_bitrate: 96_000,
+    }
+    assert silly.next_attempt(under_budget, 10_000_000, 5_000_000).is_none()
+
+    let zero_guard = silly.Plan {
+        width: 0,
+        height: 0,
+        fps: 60.0,
+        video_bitrate: 0,
+        audio_bitrate: 0,
+    }
+    assert silly.next_attempt(zero_guard, 10_000_000, 12_000_000).is_none()
+}
+
+test "next attempt applies scaled audio floor and guards zero actual bytes" {
+    let p = silly.Plan {
+        width: 1280,
+        height: 720,
+        fps: 30.0,
+        video_bitrate: 500_000,
+        audio_bitrate: 40_000,
+    }
+    match silly.next_attempt(p, 1_000_000, 4_000_000) {
+        .Some(n) => {
+            assert n.video_bitrate == 118_750
+            assert n.audio_bitrate == 32_000
+        }
+        .None => assert false
+    }
+
+    let zero_actual = silly.Plan {
+        width: 640,
+        height: 360,
+        fps: 30.0,
+        video_bitrate: 200_000,
+        audio_bitrate: 64_000,
+    }
+    match silly.next_attempt(zero_actual, 0, 0) {
+        .Some(n) => {
+            assert n.video_bitrate == 40_000
+            assert n.audio_bitrate == 32_000
+        }
+        .None => assert false
+    }
+}
+
+test "scaled floors video at 40 kbps and audio at 32 kbps while keeping silent audio zero" {
+    let p = silly.Plan {
+        width: 640,
+        height: 360,
+        fps: 24.0,
+        video_bitrate: 200_000,
+        audio_bitrate: 64_000,
+    }
+    let s = p.scaled(0.01)
+    assert s.width == 640
+    assert s.height == 360
+    assert s.fps == 24.0
+    assert s.video_bitrate == 40_000
+    assert s.audio_bitrate == 32_000
+
+    let silent = silly.Plan {
+        width: 640,
+        height: 360,
+        fps: 24.0,
+        video_bitrate: 200_000,
+        audio_bitrate: 0,
+    }
+    let ss = silent.scaled(0.01)
+    assert ss.video_bitrate == 40_000
+    assert ss.audio_bitrate == 0
+}

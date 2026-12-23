@@ -1,0 +1,209 @@
+/// Pure and host tests for tool discovery, picker plans, reveal commands, and
+/// process helpers.
+namespace silly.tools_tests
+
+// MARK: - Reveal command plans
+
+test "reveal_argv on macOS opens Finder and selects the file" {
+    let (program, args) = silly.reveal_argv("/Users/felipe/Movies/My Clip.mp4", .MacOs)
+    assert program == "open"
+    assert args.len() == 2
+    assert args[0] == "-R"
+    assert args[1] == "/Users/felipe/Movies/My Clip.mp4"
+}
+
+test "Windows explorer reveal keeps the switch unquoted and only quotes the path" {
+    let path: str = r#"C:\Users\Felipe\Videos\My Clip.mp4"#
+    assert silly.windows_reveal_raw_args(path) == r#"/select,"C:\Users\Felipe\Videos\My Clip.mp4""#
+    let (program, args) = silly.reveal_argv(path, .Windows)
+    assert program == "explorer.exe"
+    assert args.len() == 0
+}
+
+test "reveal_argv on Linux opens the parent directory" {
+    let (program, args) = silly.reveal_argv("/home/felipe/Videos/My Clip.mp4", .Linux)
+    assert program == "xdg-open"
+    assert args.len() == 1
+    assert args[0] == "/home/felipe/Videos/"
+
+    let (root_prog, root_args) = silly.reveal_argv("/clip.mp4", .Linux)
+    assert root_prog == "xdg-open"
+    assert root_args.len() == 1
+    assert root_args[0] == "/"
+}
+
+test "reveal_argv on Linux falls back to the path when it has no directory" {
+    let (program, args) = silly.reveal_argv("clip.mp4", .Linux)
+    assert program == "xdg-open"
+    assert args.len() == 1
+    assert args[0] == "clip.mp4"
+}
+
+// MARK: - Native picker specs
+
+test "picker_specs on macOS uses osascript choose file" {
+    let specs = silly.picker_specs(.MacOs)
+    assert specs.len() == 1
+    assert specs[0].program == "osascript"
+    assert specs[0].args.len() == 2
+    assert specs[0].args[0] == "-e"
+    let script: str = specs[0].args[1]
+    assert script.contains("POSIX path of")
+    assert script.contains("choose file with prompt \"Choose a video\"")
+    assert script.contains("public.movie")
+}
+
+test "picker_specs on Windows prefers powershell then pwsh with OpenFileDialog" {
+    let specs = silly.picker_specs(.Windows)
+    assert specs.len() == 3
+    assert specs[0].program == "powershell.exe"
+    assert specs[1].program == "pwsh.exe"
+    assert specs[2].program == "pwsh"
+    for spec in specs {
+        assert spec.args.len() == 5
+        assert spec.args[0] == "-NoProfile"
+        assert spec.args[1] == "-NonInteractive"
+        assert spec.args[2] == "-Sta"
+        assert spec.args[3] == "-Command"
+        let script: str = spec.args[4]
+        assert script.contains("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8")
+        assert script.contains("System.Windows.Forms.OpenFileDialog")
+        assert script.contains("Write-Output $$f.FileName")
+        assert script.contains("Choose a video")
+        assert script.contains("*.mp4")
+        assert script.contains("*.mov")
+        assert script.contains("*.mkv")
+        assert script.contains("*.webm")
+        assert script.contains("*.avi")
+        assert script.contains("*.m4v")
+    }
+}
+
+test "picker_specs on Linux prefers zenity then kdialog with video filters" {
+    let specs = silly.picker_specs(.Linux)
+    assert specs.len() == 2
+    assert specs[0].program == "zenity"
+    assert specs[0].args.len() == 3
+    assert specs[0].args[0] == "--file-selection"
+    assert specs[0].args[1] == "--title=Choose a video"
+    let filter: str = specs[0].args[2]
+    assert filter.starts_with("--file-filter=")
+    assert filter.contains("*.mp4")
+    assert filter.contains("*.mov")
+    assert filter.contains("*.mkv")
+    assert filter.contains("*.webm")
+    assert filter.contains("*.avi")
+    assert filter.contains("*.m4v")
+
+    assert specs[1].program == "kdialog"
+    assert specs[1].args.len() == 3
+    assert specs[1].args[0] == "--getopenfilename"
+    assert specs[1].args[1] == "."
+    let kfilter: str = specs[1].args[2]
+    assert kfilter.contains("*.mp4")
+    assert kfilter.contains("*.mov")
+    assert kfilter.contains("*.mkv")
+    assert kfilter.contains("*.webm")
+    assert kfilter.contains("*.avi")
+    assert kfilter.contains("*.m4v")
+}
+
+// MARK: - Tool candidates and path helpers
+
+test "exe_file_name appends .exe only on Windows when missing" {
+    assert silly.exe_file_name("ffmpeg", .Windows) == "ffmpeg.exe"
+    assert silly.exe_file_name("ffmpeg.exe", .Windows) == "ffmpeg.exe"
+    assert silly.exe_file_name("ffprobe.COM", .Windows) == "ffprobe.COM"
+    assert silly.exe_file_name("ffmpeg", .Linux) == "ffmpeg"
+    assert silly.exe_file_name("ffprobe", .MacOs) == "ffprobe"
+}
+
+test "join_path uses the separator for the OS and tolerates existing separators" {
+    assert silly.join_path("/usr/bin", "ffmpeg", .Linux) == "/usr/bin/ffmpeg"
+    assert silly.join_path("/usr/bin/", "ffmpeg", .Linux) == "/usr/bin/ffmpeg"
+    assert silly.join_path("", "ffmpeg", .Linux) == "ffmpeg"
+    assert silly.join_path("/usr/bin", "", .Linux) == "/usr/bin"
+    assert silly.join_path(r#"C:\ffmpeg\bin"#, "ffmpeg.exe", .Windows) == r#"C:\ffmpeg\bin\ffmpeg.exe"#
+    assert silly.join_path("C:\\ffmpeg\\bin\\", "ffmpeg.exe", .Windows) == r#"C:\ffmpeg\bin\ffmpeg.exe"#
+}
+
+test "local and fallback candidate groups are ordered per OS" {
+    let mac_local = silly.local_tool_candidates("/Applications/SillyCompress.app/Contents/MacOS", "ffmpeg", .MacOs)
+    assert mac_local.len() == 3
+    assert mac_local[0] == "/Applications/SillyCompress.app/Contents/MacOS/ffmpeg"
+    assert mac_local[1] == "/Applications/SillyCompress.app/Contents/MacOS/../Frameworks/ffmpeg"
+    assert mac_local[2] == "/Applications/SillyCompress.app/Contents/MacOS/../Resources/ffmpeg"
+    let mac_fallback = silly.fallback_tool_candidates("ffmpeg", .MacOs)
+    assert mac_fallback.len() == 2
+    assert mac_fallback[0] == "/opt/homebrew/bin/ffmpeg"
+    assert mac_fallback[1] == "/usr/local/bin/ffmpeg"
+
+    let win_local = silly.local_tool_candidates(r#"C:\Program Files\Silly"#, "ffmpeg", .Windows)
+    assert win_local.len() == 1
+    assert win_local[0] == r#"C:\Program Files\Silly\ffmpeg.exe"#
+    let win_fallback = silly.fallback_tool_candidates("ffmpeg", .Windows)
+    assert win_fallback.len() == 1
+    assert win_fallback[0] == r#"C:\ffmpeg\bin\ffmpeg.exe"#
+
+    let linux_local = silly.local_tool_candidates("/opt/silly", "ffprobe", .Linux)
+    assert linux_local.len() == 1
+    assert linux_local[0] == "/opt/silly/ffprobe"
+    let linux_fallback = silly.fallback_tool_candidates("ffprobe", .Linux)
+    assert linux_fallback.len() == 1
+    assert linux_fallback[0] == "/usr/bin/ffprobe"
+
+    assert silly.local_tool_candidates("", "ffmpeg", .Linux).len() == 0
+}
+
+// MARK: - Host resolution
+
+test "run_capture captures stdout, discards stderr, and preserves nonzero status" {
+    if silly.host_os() is .Windows {
+        return
+    }
+    provide { std.sys.Host } {
+        match silly.run_capture("/bin/sh", ["-c", "printf hi; printf oops >&2"]) {
+            .Some(out) => {
+                assert out.status is std.sys.Exit.Code { code: 0 }
+                assert out.stdout == "hi"
+                assert out.stderr == ""
+            }
+            .None => assert false,
+        }
+        match silly.run_capture("/bin/sh", ["-c", "exit 7"]) {
+            .Some(out) => assert out.status is std.sys.Exit.Code { code: 7 },
+            .None => assert false,
+        }
+        assert silly.run_capture("/nonexistent/silly-tool", []) is .None
+    }
+}
+
+test "try_file_size reports bytes and returns none for a missing path" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("silly-tools-size")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = td.join("sample.bin")?
+        std.sys.write_text(path, "123456789")?
+        assert (silly.try_file_size(path) ?? 0u64) == 9u64
+        let missing: str = td.join("missing.bin")?
+        assert silly.try_file_size(missing) is .None
+        assert silly.try_file_size(dir) is .None
+    }
+}
+
+test "find_tool prefers an existing explicit executable override" {
+    provide { std.sys.Host } {
+        let shell: str = if silly.host_os() is .Windows {
+            r#"C:\Windows\System32\cmd.exe"#
+        } else {
+            "/bin/sh"
+        }
+        let padded: str = "  ${shell}  "
+        match silly.find_tool(.Some(padded), "", "ffmpeg", silly.host_os()) {
+            .Some(found) => assert found == shell,
+            .None => assert false,
+        }
+    }
+}
+

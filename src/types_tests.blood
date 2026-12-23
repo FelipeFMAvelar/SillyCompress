@@ -1,0 +1,95 @@
+/// Pure tests for shared model helpers: formatting, silly.presets, paths and naming.
+namespace silly.types_tests
+
+fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.000001
+}
+
+test "quality mode metadata matches the encoder plan" {
+    assert silly.QualityMode.Fast.title() == "Fast"
+    assert silly.QualityMode.Quality.title() == "Quality"
+    assert silly.QualityMode.Fast.detail().len() > 0u64
+    assert silly.QualityMode.Fast.suffix() == ""
+    assert silly.QualityMode.Quality.suffix() == "_hq"
+    assert near(silly.QualityMode.Fast.bits_per_pixel(), 0.035)
+    assert near(silly.QualityMode.Quality.bits_per_pixel(), 0.03)
+    assert near(silly.QualityMode.Fast.safety(), 0.90)
+    assert near(silly.QualityMode.Quality.safety(), 0.965)
+    assert silly.QualityMode.Fast.index() == 0u64
+    assert silly.QualityMode.Quality.index() == 1u64
+    assert silly.QualityMode.from_index(0u64) is .Fast
+    assert silly.QualityMode.from_index(7u64) is .Quality
+}
+
+test "plan summary and scaling" {
+    let p = silly.Plan { width: 1280, height: 720, fps: 30.0, video_bitrate: 1_000_000, audio_bitrate: 128_000 }
+    assert p.summary() == "1280 × 720 · 30 fps"
+    let q = p.scaled(0.5)
+    assert q.width == 1280 && q.height == 720
+    assert q.video_bitrate == 500_000u64
+    assert q.audio_bitrate == 64_000u64
+    let floor_plan = silly.Plan { width: 320, height: 240, fps: 30.0, video_bitrate: 50_000, audio_bitrate: 40_000 }
+    let scaled_floor = floor_plan.scaled(0.01)
+    assert scaled_floor.video_bitrate == 40_000u64
+    assert scaled_floor.audio_bitrate == 32_000u64
+    let silent = silly.Plan { width: 320, height: 240, fps: 24.0, video_bitrate: 200_000, audio_bitrate: 0 }
+    assert silent.scaled(0.5).audio_bitrate == 0u64
+    assert silent.summary() == "320 × 240 · 24 fps"
+}
+
+test "size and duration formatting" {
+    assert near(silly.megabytes(1_500_000), 1.5)
+    assert silly.format_mb(12.34) == "12.3 MB"
+    assert silly.format_mb(0.0) == "0.0 MB"
+    assert silly.format_mb(-3.0) == "0.0 MB"
+    assert silly.format_mb(99.95) == "100.0 MB"
+    assert silly.format_duration(0.0) == "0:00"
+    assert silly.format_duration(65.9) == "1:05"
+    assert silly.format_duration(600.0) == "10:00"
+    assert silly.format_dimensions(1920, 1080) == "1920 × 1080"
+    assert silly.format_dimensions(0, 1080) == "video"
+}
+
+test "target silly.presets and slider rules match the original app" {
+    assert silly.max_target_mb(8.2) == 7.0
+    assert silly.max_target_mb(0.2) == 1.0
+    assert silly.max_slider_mb(8.2) == 20.0
+    assert silly.max_slider_mb(64.4) == 63.0
+    assert silly.initial_target_mb(8.2) == 7.0
+    assert silly.initial_target_mb(30.0) == 10.0
+    assert silly.initial_target_mb(0.2) == 1.0
+
+    assert silly.presets(8.2) == [20u32]
+    assert silly.presets(20.8) == [10u32, 16u32, 20u32]
+    assert silly.presets(90.0) == [10u32, 16u32, 20u32, 25u32, 50u32]
+}
+
+test "output naming and path rules for POSIX and Windows inputs" {
+    assert silly.output_file_name("/tmp/My Clip.mov", 12.0, .Fast) == "My Clip_silly_12MB.mp4"
+    assert silly.output_file_name("/tmp/My Clip.mov", 12.6, .Quality) == "My Clip_silly_13MB_hq.mp4"
+    assert silly.output_path("/tmp/My Clip.mov", 10.0, .Fast) == "/tmp/My Clip_silly_10MB.mp4"
+    assert silly.output_path("clip.mp4", 10.0, .Fast) == "clip_silly_10MB.mp4"
+
+    let win_in = r#"C:\Users\Felipe\Videos\Clip.mov"#
+    let win_out = r#"C:\Users\Felipe\Videos\Clip_silly_10MB.mp4"#
+    assert silly.output_path(win_in, 10.0, .Fast) == win_out
+    assert silly.output_file_name(win_in, 10.0, .Quality) == "Clip_silly_10MB_hq.mp4"
+    assert silly.output_path("/dir/.hidden", 16.0, .Fast) == "/dir/.hidden_silly_16MB.mp4"
+    assert silly.output_path("/dir/archive.tar.gz", 16.0, .Fast) == "/dir/archive.tar_silly_16MB.mp4"
+}
+
+test "path component helpers" {
+    assert silly.parent_prefix_of("/a/b/c.mp4") == "/a/b/"
+    assert silly.parent_prefix_of(r#"C:\a\b\c.mp4"#) == r#"C:\a\b\"#
+    assert silly.parent_prefix_of("c.mp4") == ""
+    assert silly.parent_prefix_of("C:video.mp4") == "C:"
+    assert silly.output_path("C:video.mp4", 10.0, silly.QualityMode.Fast) == "C:video_silly_10MB.mp4"
+    assert silly.file_name_of("/a/b/c.mp4") == "c.mp4"
+    assert silly.file_name_of("C:video.mp4") == "video.mp4"
+    assert silly.file_name_of(r#"C:\a\b\c.mp4"#) == "c.mp4"
+    assert silly.strip_last_extension("a.b.c") == "a.b"
+    assert silly.strip_last_extension("noext") == "noext"
+    assert silly.strip_last_extension(".hidden") == ".hidden"
+    assert silly.last_separator_at("a/b").is_some()
+    assert silly.last_separator_at("abc").is_none()
+}

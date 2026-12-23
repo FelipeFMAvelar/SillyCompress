@@ -1,0 +1,399 @@
+/// Tool discovery, native file picker, reveal-in-file-manager, and small
+/// process/stat helpers shared by the SillyCompress app shell.
+namespace silly
+
+/// A candidate OS dialog command. `program` is resolved through PATH by the
+/// caller (or run directly when the platform provides it), and `args` are
+/// passed verbatim without a shell.
+pub struct PickerSpec {
+    pub program: str
+    pub args: Vec<str>
+}
+
+// MARK: - Tool discovery
+
+/// ASCII case-insensitive suffix check for Windows executable extensions.
+priv fn ends_with_ci(text: str, suffix: str) -> bool {
+    let n: u64 = suffix.len()
+    if text.len() < n {
+        return false
+    }
+    let start: u64 = text.len() - n
+    for i in 0..n {
+        let a: u8 = text.byte(start + i)
+        let b: u8 = suffix.byte(i)
+        let lower_a: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lower_b: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lower_a != lower_b {
+            return false
+        }
+    }
+    true
+}
+
+/// Accept `.exe` on Windows (unless already present) so shipped tools and
+/// candidate paths name real binaries.
+pub fn exe_file_name(name: str, os: HostOs) -> str {
+    if os is .Windows && !ends_with_ci(name, ".exe") && !ends_with_ci(name, ".com") {
+        "${name}.exe"
+    } else {
+        name.clone()
+    }
+}
+
+/// Join a path fragment using the separator style of `os`.
+pub fn join_path(base: str, child: str, os: HostOs) -> str {
+    if base.len() == 0 {
+        return child.clone()
+    }
+    if child.len() == 0 {
+        return base.clone()
+    }
+    let last: u8 = base.byte(base.len() - 1)
+    if last == 47u8 || last == 92u8 {
+        "${base}${child}"
+    } else {
+        let sep: str = if os is .Windows { "\\" } else { "/" }
+        "${base}${sep}${child}"
+    }
+}
+
+/// Executables beside the running program, plus macOS bundle locations.
+pub fn local_tool_candidates(exe_dir: str, name: str, os: HostOs) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if exe_dir.len() == 0 {
+        return out
+    }
+    out.push(join_path(exe_dir, exe_file_name(name, os), os))
+    if os is .MacOs {
+        out.push(join_path(exe_dir, "../Frameworks/${name}", os))
+        out.push(join_path(exe_dir, "../Resources/${name}", os))
+    }
+    out
+}
+
+/// Last-resort install locations checked after PATH.
+pub fn fallback_tool_candidates(name: str, os: HostOs) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match os {
+        .MacOs => {
+            out.push("/opt/homebrew/bin/${name}")
+            out.push("/usr/local/bin/${name}")
+        }
+        .Windows => {
+            out.push("C:\\ffmpeg\\bin\\${exe_file_name(name, os)}")
+        }
+        .Linux => {
+            out.push("/usr/bin/${name}")
+        }
+    }
+    out
+}
+
+/// Whether `path` names an existing executable file on `os`.
+priv fn is_executable_file(path: str, os: HostOs) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return false
+    }
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if !(st.kind is std.sys.FileKind.File) {
+            return false
+        }
+        if os is .Windows {
+            return true
+        }
+        (st.mode & 0o111u16) != 0u16
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Find an executable tool: explicit env override, beside the current
+/// executable (and macOS bundle), PATH, then fixed fallback locations.
+pub fn find_tool(
+    explicit_env: Option<str>,
+    exe_dir: str,
+    name: str,
+    os: HostOs,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if explicit_env is .Some(raw) {
+        let candidate: str = raw.trim().clone()
+        if candidate.len() > 0 && is_executable_file(candidate, os) {
+            return .Some(candidate)
+        }
+    }
+
+    for candidate in local_tool_candidates(exe_dir, name, os) {
+        if is_executable_file(candidate, os) {
+            return .Some(candidate.clone())
+        }
+    }
+
+    if std.sys.which(name, .BinaryOnly) is .Some(found) {
+        return .Some(found)
+    }
+    if os is .Windows {
+        let with_ext: str = exe_file_name(name, os)
+        if with_ext != name {
+            if std.sys.which(with_ext, .BinaryOnly) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+
+    for candidate in fallback_tool_candidates(name, os) {
+        if is_executable_file(candidate, os) {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+/// Directory holding the running executable, with a trailing separator when
+/// available; `None` when the process path cannot be read.
+priv fn self_exe_dir() -> Option<str> needs { std.sys.Process } {
+    let resolved: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match resolved {
+        .Some(path) => .Some(parent_prefix_of(path)),
+        .None => .None,
+    }
+}
+
+pub fn ffmpeg_path() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { SillyError } {
+    let exe_dir: str = match self_exe_dir() {
+        .Some(dir) => dir,
+        .None => "",
+    }
+    let found: Option<str> = find_tool(
+        std.sys.Env.var("SILLY_FFMPEG"),
+        exe_dir,
+        "ffmpeg",
+        host_os(),
+    )
+    match found {
+        .Some(path) => path,
+        .None => fail .ToolMissing { name: "ffmpeg" },
+    }
+}
+
+pub fn ffprobe_path() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { SillyError } {
+    let exe_dir: str = match self_exe_dir() {
+        .Some(dir) => dir,
+        .None => "",
+    }
+    let found: Option<str> = find_tool(
+        std.sys.Env.var("SILLY_FFPROBE"),
+        exe_dir,
+        "ffprobe",
+        host_os(),
+    )
+    match found {
+        .Some(path) => path,
+        .None => fail .ToolMissing { name: "ffprobe" },
+    }
+}
+
+// MARK: - Native file picker
+
+/// POSIX path printed by osascript after the user chooses a movie.
+pub fn mac_picker_script() -> str {
+    r#"POSIX path of (choose file with prompt "Choose a video" of type {"public.movie"})"#
+}
+
+/// PowerShell script that opens a filtered video picker and prints the choice.
+pub fn windows_picker_script() -> str {
+    r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Title = 'Choose a video'; $f.Filter = 'Video files|*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v'; if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.FileName }"#
+}
+
+priv fn windows_picker_spec(program: str) -> PickerSpec {
+    let args: Vec<str> = [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Sta",
+        "-Command",
+        windows_picker_script(),
+    ]
+    PickerSpec { program: program.clone(), args }
+}
+
+/// Pure picker command plans in preference order for each OS.
+pub fn picker_specs(os: HostOs) -> Vec<PickerSpec> {
+    let specs: Vec<PickerSpec> = Vec.new()
+    match os {
+        .MacOs => {
+            let args: Vec<str> = ["-e", mac_picker_script()]
+            specs.push(PickerSpec { program: "osascript", args })
+        }
+        .Windows => {
+            specs.push(windows_picker_spec("powershell.exe"))
+            specs.push(windows_picker_spec("pwsh.exe"))
+            specs.push(windows_picker_spec("pwsh"))
+        }
+        .Linux => {
+            let zenity_args: Vec<str> = [
+                "--file-selection",
+                "--title=Choose a video",
+                "--file-filter=Video files | *.mp4 *.mov *.mkv *.webm *.avi *.m4v",
+            ]
+            specs.push(PickerSpec { program: "zenity", args: zenity_args })
+            let kdialog_args: Vec<str> = [
+                "--getopenfilename",
+                ".",
+                "Video files (*.mp4 *.mov *.mkv *.webm *.avi *.m4v)",
+            ]
+            specs.push(PickerSpec { program: "kdialog", args: kdialog_args })
+        }
+    }
+    specs
+}
+
+/// Run a picker command once, returning a trimmed non-empty stdout path only
+/// when it exits with status 0.
+priv fn run_picker(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    match run_capture(program, args) {
+        .Some(out) => {
+            if out.status is std.sys.Exit.Code { code: 0 } {
+                let path: str = out.stdout.trim().clone()
+                if path.len() > 0 {
+                    .Some(path)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Open the platform's native video file chooser. Returns the chosen path, or
+/// `None` when the user cancels or no picker is available.
+pub fn pick_video_file() -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let os: HostOs = host_os()
+    let specs: Vec<PickerSpec> = picker_specs(os)
+    match os {
+        .MacOs => {
+            for spec in specs {
+                if run_picker(spec.program, spec.args) is .Some(path) {
+                    return .Some(path)
+                }
+                return .None
+            }
+            .None
+        }
+        .Windows | .Linux => {
+            for spec in specs {
+                if std.sys.which(spec.program, .BinaryOnly) is .Some(resolved) {
+                    return run_picker(resolved, spec.args)
+                }
+            }
+            .None
+        }
+    }
+}
+
+// MARK: - Reveal in file manager
+
+/// Windows Explorer needs `/select,` unquoted followed by the quoted path;
+/// `std.sys.arg` would quote the whole switch, so this goes in `raw_win_args`.
+pub fn windows_reveal_raw_args(path: str) -> str {
+    "/select,\"${path}\""
+}
+
+/// Pure reveal command plan for `path` on `os`. Windows returns no ordinary
+/// args because [[reveal]] passes its raw Explorer argument tail separately.
+pub fn reveal_argv(path: str, os: HostOs) -> (str, Vec<str>) {
+    match os {
+        .MacOs => {
+            let args: Vec<str> = ["-R", path.clone()]
+            ("open", args)
+        }
+        .Windows => {
+            let args: Vec<str> = Vec.new()
+            ("explorer.exe", args)
+        }
+        .Linux => {
+            let dir: str = parent_prefix_of(path)
+            let target: str = if dir.len() > 0 { dir } else { path.clone() }
+            let args: Vec<str> = [target]
+            ("xdg-open", args)
+        }
+    }
+}
+
+/// Show `path` in the platform file manager. Failures and non-zero exits are
+/// deliberately ignored.
+pub fn reveal(path: str) -> () needs { std.sys.Process } {
+    let os: HostOs = host_os()
+    if os is .Windows {
+        let cmd: std.sys.Command = std.sys.command("explorer.exe")
+        cmd.raw_win_args = .Some(windows_reveal_raw_args(path))
+        cmd.stdout = std.sys.Stream.Null
+        cmd.stderr = std.sys.Stream.Null
+        let _: bool = try {
+            let _out: std.sys.Output = std.sys.Process.run_status(cmd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return
+    }
+    let (program, args) = reveal_argv(path, os)
+    let _: bool = run_quiet(program, args)
+    ()
+}
+
+priv fn run_quiet(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let _out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// MARK: - Process and filesystem helpers
+
+/// Run a command capturing stdout and discarding stderr. Returns `None` only
+/// when the child cannot be started; a non-zero exit is still an `Output`.
+pub fn run_capture(program: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// File size in bytes following symlinks, or `None` when `path` is missing or
+/// is not a regular file.
+pub fn try_file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if st.kind is std.sys.FileKind.File {
+            .Some(st.len)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+

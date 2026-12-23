@@ -1,0 +1,284 @@
+/// Shared model types and pure helpers for SillyCompress.
+namespace silly
+
+@derive(Copy, Eq, Show)
+pub enum HostOs {
+    MacOs
+    Windows
+    Linux
+}
+
+pub fn host_os() -> HostOs {
+    match std.os.target() {
+        .MacOs => .MacOs
+        .Windows => .Windows
+        _ => .Linux
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum QualityMode {
+    Fast
+    Quality
+}
+
+pub fn QualityMode.title(m: QualityMode) -> str {
+    match m {
+        .Fast => "Fast"
+        .Quality => "Quality"
+    }
+}
+
+pub fn QualityMode.detail(m: QualityMode) -> str {
+    match m {
+        .Fast => "Hardware encode, done in seconds"
+        .Quality => "Slower, but sharper at the same size"
+    }
+}
+
+/// Bits per pixel the picture needs before it stops looking soft. The fast
+/// path trades some efficiency for speed, so it asks for a little more.
+pub fn QualityMode.bits_per_pixel(m: QualityMode) -> f64 {
+    match m {
+        .Fast => 0.035
+        .Quality => 0.03
+    }
+}
+
+/// Share of the budget the encoder aims at, leaving room for container and
+/// audio overhead.
+pub fn QualityMode.safety(m: QualityMode) -> f64 {
+    match m {
+        .Fast => 0.90
+        .Quality => 0.965
+    }
+}
+
+pub fn QualityMode.suffix(m: QualityMode) -> str {
+    match m {
+        .Fast => ""
+        .Quality => "_hq"
+    }
+}
+
+pub fn QualityMode.index(m: QualityMode) -> u64 {
+    match m {
+        .Fast => 0
+        .Quality => 1
+    }
+}
+
+pub fn QualityMode.from_index(i: u64) -> QualityMode {
+    if i == 0 { .Fast } else { .Quality }
+}
+
+@derive(Copy)
+pub struct ProbeResult {
+    pub duration_s: f64
+    pub width: u32
+    pub height: u32
+    pub fps: f64
+    pub has_audio: bool
+}
+
+pub struct SourceSpec {
+    pub path: str
+    pub size_bytes: u64
+    pub duration_s: f64
+    /// Picture size as displayed: a portrait clip's rotation is applied.
+    pub width: u32
+    pub height: u32
+    pub fps: f64
+    pub has_audio: bool
+}
+
+@derive(Copy)
+pub struct Plan {
+    pub width: u32
+    pub height: u32
+    pub fps: f64
+    pub video_bitrate: u64
+    pub audio_bitrate: u64
+}
+
+/// "1280 × 720 · 30 fps", for the size picker and the result card.
+pub fn Plan.summary(p: Plan) -> str {
+    let fps_i: u64 = std.f64.round(p.fps).to_u64()
+    "${p.width} × ${p.height} · ${fps_i} fps"
+}
+
+/// The same picture with a smaller bitrate budget.
+pub fn Plan.scaled(p: Plan, factor: f64) -> Plan {
+    let scaled_video = std.f64.max(40_000.0, p.video_bitrate.to_f64() * factor)
+    let scaled_audio = if p.audio_bitrate > 0 {
+        std.f64.max(32_000.0, p.audio_bitrate.to_f64() * factor)
+    } else {
+        0.0
+    }
+    Plan {
+        width: p.width
+        height: p.height
+        fps: p.fps
+        video_bitrate: scaled_video.to_u64()
+        audio_bitrate: scaled_audio.to_u64()
+    }
+}
+
+pub struct CompressResult {
+    pub path: str
+    pub size_bytes: u64
+    pub reduction: f64
+    pub plan: Plan
+}
+
+pub enum SillyError {
+    ToolMissing { name: str }
+    ProbeFailed { detail: str }
+    EncodeFailed { detail: str }
+    TooLarge { detail: str }
+}
+
+pub fn SillyError.message(e: SillyError) -> str {
+    match e {
+        .ToolMissing { name } => "Bundled ${name} could not be found."
+        .ProbeFailed { detail } => "Couldn't read that video: ${detail}"
+        .EncodeFailed { detail } => "Encoding failed: ${detail}"
+        .TooLarge { detail } => "Couldn't reach the target size. ${detail}"
+    }
+}
+
+pub fn megabytes(bytes: u64) -> f64 {
+    bytes.to_f64() / 1_000_000.0
+}
+
+/// One decimal place, e.g. "12.4 MB".
+pub fn format_mb(mb: f64) -> str {
+    let tenths: u64 = std.f64.round(std.f64.max(0.0, mb) * 10.0).to_u64()
+    let whole: u64 = tenths / 10
+    let frac: u64 = tenths % 10
+    "${whole}.${frac} MB"
+}
+
+/// "m:ss" for a duration in seconds.
+pub fn format_duration(seconds: f64) -> str {
+    let total: u64 = std.f64.max(0.0, seconds).to_u64()
+    let mins: u64 = total / 60
+    let secs: u64 = total % 60
+    if secs < 10 { "${mins}:0${secs}" } else { "${mins}:${secs}" }
+}
+
+pub fn format_dimensions(width: u32, height: u32) -> str {
+    if width == 0 || height == 0 { "video" } else { "${width} × ${height}" }
+}
+
+/// Largest sensible target below the original file, leaving a little room.
+pub fn max_target_mb(original_mb: f64) -> f64 {
+    let floor = std.f64.floor(original_mb - 0.5)
+    if floor < 1.0 { 1.0 } else { floor }
+}
+
+/// The slider reaches the 20 MB preset even when the original is smaller.
+pub fn max_slider_mb(original_mb: f64) -> f64 {
+    let m = max_target_mb(original_mb)
+    if m < 20.0 { 20.0 } else { m }
+}
+
+/// Targets that fit the places these files go: Discord's 20 MB and WhatsApp's
+/// 16 MB, with room to spare for larger uploads. 20 MB is always offered.
+pub fn presets(original_mb: f64) -> Vec<u32> {
+    let limit: f64 = max_target_mb(original_mb)
+    let all: [u32; 5] = [10, 16, 20, 25, 50]
+    let out = Vec.with_capacity<u32>(5)
+    for p in all {
+        if p == 20 || p.to_f64() <= limit {
+            out.push(p)
+        }
+    }
+    out
+}
+
+pub fn initial_target_mb(original_mb: f64) -> f64 {
+    let limit: f64 = max_target_mb(original_mb)
+    let lower: f64 = if limit < 1.0 { 1.0 } else { limit }
+    if lower < 10.0 { lower } else { 10.0 }
+}
+
+/// Rounded integer MB used in output names.
+pub fn rounded_target_mb(target_mb: f64) -> u64 {
+    std.f64.round(std.f64.max(1.0, target_mb)).to_u64()
+}
+
+/// Base name for the compressed output, no directory.
+pub fn output_file_name(input_path: str, target_mb: f64, mode: QualityMode) -> str {
+    let name: str = file_name_of(input_path)
+    let stem: str = strip_last_extension(name)
+    let mb: u64 = rounded_target_mb(target_mb)
+    "${stem}_silly_${mb}MB${mode.suffix()}.mp4"
+}
+
+/// Sibling path in the same directory as the input, preserving its separator style.
+pub fn output_path(input_path: str, target_mb: f64, mode: QualityMode) -> str {
+    let dir: str = parent_prefix_of(input_path)
+    let name: str = output_file_name(input_path, target_mb, mode)
+    "${dir}${name}"
+}
+
+/// Byte index of the last directory separator (`/` or `\`), or `.None`.
+pub fn last_separator_at(path: str) -> Option<u64> {
+    let n: u64 = path.len()
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+pub fn parent_prefix_of(path: str) -> str {
+    match last_separator_at(path) {
+        .Some(ix) => path[0..ix + 1].clone()
+        .None => {
+            // Drive-relative Windows path such as "C:video.mp4": keep the drive.
+            if path.len() >= 2 && path.byte(1) == 58u8 {
+                path[0..2].clone()
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+pub fn file_name_of(path: str) -> str {
+    match last_separator_at(path) {
+        .Some(ix) => path[ix + 1..path.len()].clone()
+        .None => {
+            // Drive-relative Windows path such as "C:video.mp4": skip the drive.
+            if path.len() >= 2 && path.byte(1) == 58u8 {
+                path[2..path.len()].clone()
+            } else {
+                path.clone()
+            }
+        }
+    }
+}
+
+/// Remove the last `.ext` from a file name, if any.
+pub fn strip_last_extension(name: str) -> str {
+    let n: u64 = name.len()
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if name.byte(i) == 46u8 {
+            dot = .Some(i)
+        }
+        i += 1
+    }
+    match dot {
+        .Some(ix) if ix > 0 => name[0..ix].clone()
+        _ => name.clone()
+    }
+}

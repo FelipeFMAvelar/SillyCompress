@@ -1,0 +1,273 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.19
+        with:
+          version: "0.0.19"
+
+      - name: Install Clang 23, native UI libraries and tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl git gnupg unzip xz-utils \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev \
+            libvulkan1 mesa-vulkan-drivers
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" |
+            sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-23 lld-23 libclang-rt-23-dev
+          sudo ln -sf /usr/bin/clang-23 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-23 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/ld.lld-23 /usr/local/bin/ld.lld
+          clang --version
+
+      - name: Install wgpu-native v29
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/wgpu.zip \
+            https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          rm -rf /tmp/wgpu
+          mkdir -p /tmp/wgpu
+          unzip -q /tmp/wgpu.zip -d /tmp/wgpu
+          sudo mkdir -p /usr/local/include/webgpu /usr/local/lib
+          sudo cp /tmp/wgpu/include/webgpu/*.h /usr/local/include/webgpu/
+          sudo cp /tmp/wgpu/lib/libwgpu_native.so /usr/local/lib/
+          sudo ldconfig
+
+      - name: Install standalone ffmpeg and ffprobe
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/ffmpeg.tar.xz \
+            https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz
+          rm -rf /tmp/ffmpeg
+          mkdir -p /tmp/ffmpeg
+          tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg --strip-components=1
+          test -x /tmp/ffmpeg/bin/ffmpeg
+          test -x /tmp/ffmpeg/bin/ffprobe
+          echo "/tmp/ffmpeg/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        env:
+          BLOOD_CC: clang-23
+        run: ./build.sh --out SillyCompress
+
+      - name: Package
+        run: tar -C dist -czf SillyCompress-linux-x86_64.tar.gz .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SillyCompress-linux-x86_64
+          path: SillyCompress-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.19
+        with:
+          version: "0.0.19"
+
+      - name: Install ffmpeg
+        run: |
+          brew install ffmpeg
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build app bundle
+        run: ./build.sh --out SillyCompress
+
+      - name: Package app
+        run: ditto -c -k --sequesterRsrc --keepParent SillyCompress.app SillyCompress-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SillyCompress-macos-arm64
+          path: SillyCompress-macos-arm64.zip
+          if-no-files-found: error
+
+  windows-ir:
+    name: Windows IR (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.19
+        with:
+          version: "0.0.19"
+
+      - name: Install Clang 23 and lld 23
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl git gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" |
+            sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-23 lld-23
+          sudo ln -sf /usr/bin/clang-23 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-23 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/ld.lld-23 /usr/local/bin/ld.lld
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Emit Windows LLVM IR
+        run: blood build silly.app.main --emit-ir --target x86_64-pc-windows-msvc -o ir-win
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-ir
+          path: ir-win
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    name: Windows x86_64
+    needs: windows-ir
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-ir
+          path: ir-win
+
+      - name: Compile IR and link SillyCompress.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Visual Studio dev shell provides INCLUDE/LIB/PATH for the Windows SDK
+          # headers and libraries used by pkg/ui's native C sources.
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio C++ tools found" }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) { throw "clang.exe not found in $llvmBin" }
+          $env:PATH = "$llvmBin;$env:PATH"
+          $env:CC = Join-Path $llvmBin "clang.exe"
+          if (-not (Get-Command lld-link.exe -ErrorAction SilentlyContinue)) { throw "lld-link.exe not found" }
+
+          # The emitted bootstrap.ps1 knows the Blood runtime libs; add the
+          # Windows system libraries that pkg/ui's FFI block links against.
+          $scriptPath = Join-Path (Get-Location) "ir-win\bootstrap.ps1"
+          $script = Get-Content -LiteralPath $scriptPath -Raw
+          $old = '& $cc @linkFlags -o blood0.exe "@$rsp" @sysLibs'
+          $uiLibs = '-ld3d12 -ldxgi -ldwrite -ldcomp -ldwmapi -limm32 -lole32 -loleaut32 -ldxguid -luser32 -lgdi32'
+          $new = '& $cc @linkFlags -o SillyCompress.exe "@$rsp" @sysLibs ' + $uiLibs
+          if (-not $script.Contains($old)) { throw "bootstrap.ps1 link line not found" }
+          Set-Content -LiteralPath $scriptPath -Value $script.Replace($old, $new) -Encoding utf8
+
+          Push-Location ir-win
+          try { & pwsh -NoProfile -File .\bootstrap.ps1 } finally { Pop-Location }
+          if (-not (Test-Path -LiteralPath "ir-win\SillyCompress.exe")) { throw "SillyCompress.exe was not produced" }
+
+      - name: Download ffmpeg and package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -LiteralPath "ir-win\SillyCompress.exe" -Destination "dist\SillyCompress.exe"
+
+          $ffmpegUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-9.1.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+          Invoke-WebRequest -Uri $ffmpegUrl -OutFile $zip
+          $dir = Join-Path $env:RUNNER_TEMP "ffmpeg"
+          if (Test-Path -LiteralPath $dir) { Remove-Item -Recurse -Force -LiteralPath $dir }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+          $ffmpeg = Get-ChildItem -LiteralPath $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $ffprobe = Get-ChildItem -LiteralPath $dir -Recurse -Filter ffprobe.exe | Select-Object -First 1
+          if (-not $ffmpeg -or -not $ffprobe) { throw "ffmpeg/ffprobe not found in archive" }
+          Copy-Item -LiteralPath $ffmpeg.FullName -Destination "dist\ffmpeg.exe"
+          Copy-Item -LiteralPath $ffprobe.FullName -Destination "dist\ffprobe.exe"
+          Compress-Archive -Path "dist\*" -DestinationPath "SillyCompress-windows-x86_64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SillyCompress-windows-x86_64
+          path: SillyCompress-windows-x86_64.zip
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          mkdir -p upload
+          find release-assets -type f -exec cp {} upload/ \;
+          ls -lh upload
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" upload/* --clobber
+          else
+            gh release create "$tag" upload/* --title "$tag" --generate-notes
+          fi

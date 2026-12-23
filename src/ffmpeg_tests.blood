@@ -1,0 +1,357 @@
+/// Unit and live tests for FFmpeg command builders and probing helpers.
+namespace silly.ffmpeg_tests
+
+fn sample_source() -> silly.SourceSpec {
+    silly.SourceSpec {
+        path: "/in/clip.mov",
+        size_bytes: 10_000_000,
+        duration_s: 10.0,
+        width: 1920,
+        height: 1080,
+        fps: 60.0,
+        has_audio: true,
+    }
+}
+
+fn sample_plan() -> silly.Plan {
+    silly.Plan {
+        width: 1280,
+        height: 720,
+        fps: 24.0,
+        video_bitrate: 1_500_000,
+        audio_bitrate: 128_000,
+    }
+}
+
+fn approx(a: f64, b: f64, eps: f64) -> bool {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        false
+    } else {
+        std.f64.abs(a - b) <= eps
+    }
+}
+
+test "pick_fast_encoder chooses platform hardware or x264 fast fallback" {
+    assert silly.pick_fast_encoder(.MacOs, " V....D libx264\n V....D h264_videotoolbox\n") == .VideoToolbox
+    assert silly.pick_fast_encoder(.MacOs, " V....D libx264\n") == .LibX264Fast
+    assert silly.pick_fast_encoder(.Windows, " V....D h264_mf\n") == .MediaFoundation
+    assert silly.pick_fast_encoder(.Windows, " V....D libx264\n") == .LibX264Fast
+    assert silly.pick_fast_encoder(.Linux, " V....D h264_nvenc\n V....D h264_vaapi\n V....D h264_videotoolbox\n V....D h264_mf\n") == .LibX264Fast
+    assert silly.pick_fast_encoder(.Linux, " V..... h264_v4l2m2m\n V....D libx264\n") == .V4L2M2M
+    assert silly.pick_fast_encoder(.Linux, "") == .LibX264Fast
+    assert silly.has_libx264(" V....D libx264\n")
+    assert !silly.has_libx264(" V....D h264_mf\n")
+}
+
+test "probe_args builds ffprobe metadata request" {
+    let got: Vec<str> = silly.probe_args("/videos/a b.mp4")
+    let want: Vec<str> = [
+        "-v", "error",
+        "-show_entries", "format=duration:stream=codec_type,width,height,avg_frame_rate:stream_side_data=rotation:stream_tags=rotate",
+        "-of", "json",
+        "/videos/a b.mp4",
+    ]
+    assert got == want
+}
+
+test "filter_chain combines scale and fps only when needed" {
+    let source = sample_source()
+    let both = silly.Plan { width: 1280, height: 720, fps: 30.0, video_bitrate: 1_000_000, audio_bitrate: 128_000 }
+    assert silly.filter_chain(source, both) == .Some("fps=30,scale=1280:720:flags=lanczos")
+
+    let scale_only = silly.Plan { width: 1920, height: 720, fps: 60.0, video_bitrate: 1_000_000, audio_bitrate: 128_000 }
+    assert silly.filter_chain(source, scale_only) == .Some("scale=1920:720:flags=lanczos")
+
+    let fps_only = silly.Plan { width: 1920, height: 1080, fps: 30.0, video_bitrate: 1_000_000, audio_bitrate: 128_000 }
+    assert silly.filter_chain(source, fps_only) == .Some("fps=30")
+
+    let rounded = silly.Plan { width: 1920, height: 1080, fps: 23.976, video_bitrate: 1_000_000, audio_bitrate: 128_000 }
+    assert silly.filter_chain(source, rounded) == .Some("fps=24")
+
+    let unchanged = silly.Plan { width: 1920, height: 1080, fps: 30.0, video_bitrate: 1_000_000, audio_bitrate: 128_000 }
+    assert silly.filter_chain(silly.SourceSpec { path: "/in/a.mp4", size_bytes: 1, duration_s: 1.0, width: 1920, height: 1080, fps: 30.0, has_audio: false }, unchanged) == .None
+
+    // Threshold: plan fps + 0.5 must be strictly below source fps.
+    let near = silly.Plan { width: 1920, height: 1080, fps: 29.6, video_bitrate: 1_000_000, audio_bitrate: 0 }
+    assert silly.filter_chain(silly.SourceSpec { path: "/in/a.mp4", size_bytes: 1, duration_s: 1.0, width: 1920, height: 1080, fps: 30.0, has_audio: false }, near) == .None
+}
+
+test "audio_args encodes stereo aac or disables audio" {
+    assert silly.audio_args(silly.Plan { width: 1280, height: 720, fps: 30.0, video_bitrate: 1_000_000, audio_bitrate: 128_000 }) == ["-c:a", "aac", "-b:a", "128000", "-ac", "2"]
+    assert silly.audio_args(silly.Plan { width: 1280, height: 720, fps: 30.0, video_bitrate: 1_000_000, audio_bitrate: 64_000 }) == ["-c:a", "aac", "-b:a", "64000", "-ac", "2"]
+    assert silly.audio_args(silly.Plan { width: 1280, height: 720, fps: 30.0, video_bitrate: 1_000_000, audio_bitrate: 0 }) == ["-an"]
+}
+
+test "fast_args for video toolbox" {
+    let got = silly.fast_args("/in/clip.mov", "/out/out.mp4", sample_source(), sample_plan(), .VideoToolbox)
+    let want: Vec<str> = [
+        "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", "/in/clip.mov",
+        "-vf", "fps=24,scale=1280:720:flags=lanczos",
+        "-c:v", "h264_videotoolbox",
+        "-profile:v", "high",
+        "-b:v", "1500000",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128000", "-ac", "2",
+        "-map_metadata", "-1", "-movflags", "+faststart", "-progress", "pipe:1",
+        "/out/out.mp4",
+    ]
+    assert got == want
+}
+
+test "fast_args for libx264 fast" {
+    let got = silly.fast_args("/in/clip.mov", "/out/out.mp4", sample_source(), sample_plan(), .LibX264Fast)
+    let want: Vec<str> = [
+        "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", "/in/clip.mov",
+        "-vf", "fps=24,scale=1280:720:flags=lanczos",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-profile:v", "high",
+        "-b:v", "1500000",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128000", "-ac", "2",
+        "-map_metadata", "-1", "-movflags", "+faststart", "-progress", "pipe:1",
+        "/out/out.mp4",
+    ]
+    assert got == want
+}
+
+test "fast_args for Linux V4L2 hardware m2m" {
+    let got = silly.fast_args("/in/clip.mov", "/out/out.mp4", sample_source(), sample_plan(), .V4L2M2M)
+    let want: Vec<str> = [
+        "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", "/in/clip.mov",
+        "-vf", "fps=24,scale=1280:720:flags=lanczos",
+        "-c:v", "h264_v4l2m2m",
+        "-b:v", "1500000",
+        "-pix_fmt", "nv12",
+        "-c:a", "aac", "-b:a", "128000", "-ac", "2",
+        "-map_metadata", "-1", "-movflags", "+faststart", "-progress", "pipe:1",
+        "/out/out.mp4",
+    ]
+    assert got == want
+}
+
+test "fast_args for media foundation and silent same-size source" {
+    let source = silly.SourceSpec {
+        path: "/in/silent.mp4",
+        size_bytes: 1000,
+        duration_s: 5.0,
+        width: 640,
+        height: 360,
+        fps: 30.0,
+        has_audio: false,
+    }
+    let plan = silly.Plan { width: 640, height: 360, fps: 30.0, video_bitrate: 800_000, audio_bitrate: 0 }
+    let got = silly.fast_args("/in/silent.mp4", "/out/silent.mp4", source, plan, .MediaFoundation)
+    let want: Vec<str> = [
+        "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", "/in/silent.mp4",
+        "-c:v", "h264_mf",
+        "-b:v", "800000",
+        "-pix_fmt", "yuv420p",
+        "-an",
+        "-map_metadata", "-1", "-movflags", "+faststart", "-progress", "pipe:1",
+        "/out/silent.mp4",
+    ]
+    assert got == want
+}
+
+test "pass_log_base and pass_log_paths" {
+    assert silly.pass_log_base("/out/video_silly_10MB.mp4") == "/out/video_silly_10MB.mp4.silly-x264"
+    assert silly.pass_log_paths("/out/x.silly-x264") == [
+        "/out/x.silly-x264-0.log",
+        "/out/x.silly-x264-0.log.mbtree",
+        "/out/x.silly-x264.log",
+        "/out/x.silly-x264.log.mbtree",
+    ]
+}
+
+test "pass1_args builds analysis pass command" {
+    let got = silly.pass1_args("/in/clip.mov", "/out/o.silly-x264", sample_source(), sample_plan())
+    let want: Vec<str> = [
+        "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", "/in/clip.mov",
+        "-vf", "fps=24,scale=1280:720:flags=lanczos",
+        "-c:v", "libx264",
+        "-profile:v", "high",
+        "-b:v", "1500000",
+        "-passlogfile", "/out/o.silly-x264",
+        "-preset", "slow",
+        "-pass", "1",
+        "-an",
+        "-f", "null",
+        "-progress", "pipe:1",
+        "-",
+    ]
+    assert got == want
+}
+
+test "pass2_args builds final pass command with audio and faststart" {
+    let got = silly.pass2_args("/in/clip.mov", "/out/o.mp4", "/out/o.silly-x264", sample_source(), sample_plan())
+    let want: Vec<str> = [
+        "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", "/in/clip.mov",
+        "-vf", "fps=24,scale=1280:720:flags=lanczos",
+        "-c:v", "libx264",
+        "-profile:v", "high",
+        "-b:v", "1500000",
+        "-passlogfile", "/out/o.silly-x264",
+        "-preset", "slow",
+        "-pass", "2",
+        "-c:a", "aac", "-b:a", "128000", "-ac", "2",
+        "-pix_fmt", "yuv420p",
+        "-map_metadata", "-1",
+        "-movflags", "+faststart",
+        "-progress", "pipe:1",
+        "/out/o.mp4",
+    ]
+    assert got == want
+}
+
+test "pass2_args silent source uses -an" {
+    let source = silly.SourceSpec {
+        path: "/in/s.mov",
+        size_bytes: 1,
+        duration_s: 2.0,
+        width: 320,
+        height: 240,
+        fps: 30.0,
+        has_audio: false,
+    }
+    let plan = silly.Plan { width: 320, height: 240, fps: 30.0, video_bitrate: 200_000, audio_bitrate: 0 }
+    let got = silly.pass2_args("/in/s.mov", "/out/s.mp4", "/out/s.silly-x264", source, plan)
+    assert got[0u64] == "-y" && got[got.len() - 1u64] == "/out/s.mp4"
+    let has_an: bool = false
+    for a in got {
+        if a == "-an" { has_an = true }
+    }
+    assert has_an
+}
+
+test "make_command collects program and args with captured stdout and null stderr" {
+    let cmd: std.sys.Command = silly.make_command("ffmpeg", ["-y", "-i", "in.mp4"])
+    assert cmd.program == "ffmpeg"
+    assert cmd.args.len() == 3u64
+    assert cmd.args[0u64] == "-y"
+    assert cmd.args[1u64] == "-i"
+    assert cmd.args[2u64] == "in.mp4"
+    assert cmd.stdout is .Capture
+    assert cmd.stderr is .Null
+}
+
+priv fn fast_live_run(
+    ffmpeg: str,
+    sample: str,
+    out_path: str,
+    source: silly.SourceSpec,
+    plan: silly.Plan,
+    encoder: silly.FastEncoder,
+) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(ffmpeg)
+    for a in silly.fast_args(sample, out_path, source, plan, encoder) {
+        std.sys.arg(mut cmd, a)
+    }
+    let ran: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match ran {
+        .Some(out) => out.status is .Code { code: 0u8 },
+        .None => false,
+    }
+}
+
+fn probe_live(path: str) -> silly.ProbeResult needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let program: str = silly.ffprobe_path() ?? ""
+    if program.len() == 0 {
+        assert false
+        return silly.ProbeResult { duration_s: 0.0, width: 0, height: 0, fps: 30.0, has_audio: false }
+    }
+    let stopping = std.sync.Atomic.new<bool>(false)
+    match silly.probe_job_with(path, program, stopping) {
+        .Ok((probe, _size)) => probe,
+        .Err(_) => {
+            assert false
+            silly.ProbeResult { duration_s: 0.0, width: 0, height: 0, fps: 30.0, has_audio: false }
+        },
+    }
+}
+
+/// End-to-end probe and encode checks using real ffmpeg/ffprobe when present.
+test "live probe and encode round trip" {
+    provide { std.sys.Host } {
+        if std.sys.which("ffmpeg", .BinaryOnly) is .None { return }
+        if std.sys.which("ffprobe", .BinaryOnly) is .None { return }
+        let ffmpeg: str = std.sys.which("ffmpeg", .BinaryOnly) ?? ""
+        let tmp = std.r#test.TempDir.with_prefix("silly-ffmpeg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let sample: str = "${dir}/sample.mp4"
+
+        // Build a tiny 1s synthetic clip with picture and sound.
+        let make_cmd: std.sys.Command = std.sys.command(ffmpeg)
+        for a in [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-c:a", "aac", "-shortest", sample.clone(),
+        ] {
+            std.sys.arg(mut make_cmd, a)
+        }
+        let made = std.sys.Process.run_status(make_cmd)?
+        assert made.status is .Code { code: 0u8 }
+
+        let probe: silly.ProbeResult = probe_live(sample)
+        assert approx(probe.duration_s, 1.0, 0.25)
+        assert probe.width == 320u32 && probe.height == 240u32
+        assert approx(probe.fps, 30.0, 1.0)
+        assert probe.has_audio
+
+        let source = silly.SourceSpec {
+            path: sample.clone(),
+            size_bytes: silly.try_file_size(sample) ?? 0u64,
+            duration_s: probe.duration_s,
+            width: probe.width,
+            height: probe.height,
+            fps: probe.fps,
+            has_audio: probe.has_audio,
+        }
+        assert source.size_bytes > 0u64
+
+        let listing: str = silly.encoder_listing(ffmpeg) ?? ""
+        assert listing.len() > 0u64
+
+        let fast_plan: silly.Plan = silly.plan(source, 1.0, .Fast)
+        let fast_out: str = "${dir}/fast.mp4"
+        let picked: silly.FastEncoder = silly.pick_fast_encoder(silly.host_os(), listing)
+        let fast_ok = fast_live_run(ffmpeg, sample, fast_out, source, fast_plan, picked)
+        if !fast_ok && !(picked is .LibX264Fast) {
+            fast_ok = fast_live_run(ffmpeg, sample, fast_out, source, fast_plan, .LibX264Fast)
+        }
+        assert fast_ok
+        let fast_bytes: u64 = silly.try_file_size(fast_out) ?? 0u64
+        assert fast_bytes > 0u64 && fast_bytes <= 1_000_000u64
+        let fast_probe: silly.ProbeResult = probe_live(fast_out)
+        assert fast_probe.width > 0u32 && fast_probe.height > 0u32 && fast_probe.duration_s > 0.0
+
+        // Two-pass quality mode with sibling log cleanup.
+        let hq_out: str = "${dir}/hq.mp4"
+        let hq_base: str = silly.pass_log_base(hq_out)
+        let p1_cmd: std.sys.Command = std.sys.command(ffmpeg)
+        for a in silly.pass1_args(sample.clone(), hq_base.clone(), source, fast_plan) {
+            std.sys.arg(mut p1_cmd, a)
+        }
+        let p1 = std.sys.Process.run_status(p1_cmd)?
+        assert p1.status is .Code { code: 0u8 }
+        let p2_cmd: std.sys.Command = std.sys.command(ffmpeg)
+        for a in silly.pass2_args(sample, hq_out.clone(), hq_base.clone(), source, fast_plan) {
+            std.sys.arg(mut p2_cmd, a)
+        }
+        let p2 = std.sys.Process.run_status(p2_cmd)?
+        assert p2.status is .Code { code: 0u8 }
+        assert (silly.try_file_size(hq_out) ?? 0u64) > 0u64
+        silly.remove_pass_logs(hq_base)
+        for path in silly.pass_log_paths(hq_base) {
+            assert !(std.sys.Fs.exists(path)?)
+        }
+    }
+}

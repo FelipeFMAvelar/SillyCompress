@@ -1,0 +1,541 @@
+/// Worker thread job commands, updates, and compression pipeline.
+namespace silly
+
+pub enum Cmd {
+    Probe { path: str }
+    Compress { source: SourceSpec, target_mb: f64, mode: QualityMode }
+    Stop
+}
+
+pub enum Update {
+    ProbeDone { probe: ProbeResult, size_bytes: u64 }
+    ProbeFailed { message: str }
+    EncodeStarted { attempt: u32, status: str }
+    Progress { fraction: f64 }
+    EncodeDone { result: CompressResult }
+    EncodeFailed { message: str }
+    CompressCancelled
+}
+
+enum AttemptOutcome {
+    Finished
+    Failed { detail: str }
+    Cancelled
+}
+
+enum JobOutcome {
+    Done { result: CompressResult }
+    Failed { message: str }
+    Cancelled
+}
+
+pub fn run_worker(
+    cmds: std.sync.Channel<Cmd>,
+    updates: std.sync.Channel<Update>,
+    stopping: std.sync.Atomic<bool>,
+) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let running: bool = true
+    // Resolved once per worker session: tool discovery and the extra
+    // `ffmpeg -encoders` process are not repeated for every job.
+    let ffprobe_cache: Option<str> = .None
+    let ffmpeg_cache: Option<str> = .None
+    let encoder_cache: Option<str> = .None
+    while running {
+        let incoming: Option<Cmd> = try {
+            .Some(cmds.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None,
+        }
+        match incoming {
+            .None => running = false,
+            .Some(cmd) => match cmd {
+                .Stop => running = false,
+                .Probe { path } => {
+                    if ffprobe_cache is .None {
+                        let resolved: Option<str> = try {
+                            .Some(silly.ffprobe_path()?)
+                        } catch {
+                            e => {
+                                let _ = updates.try_send(Update.ProbeFailed { message: SillyError.message(e) })
+                                .None
+                            },
+                        }
+                        ffprobe_cache = resolved
+                    }
+                    match ffprobe_cache {
+                        .Some(program) => {
+                            match probe_job_with(path, program, stopping) {
+                                .Ok((probe, size_bytes)) => {
+                                    let _ = updates.try_send(Update.ProbeDone { probe, size_bytes })
+                                },
+                                .Err(err) => {
+                                    let _ = updates.try_send(Update.ProbeFailed { message: SillyError.message(err) })
+                                },
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .Compress { source, target_mb, mode } => {
+                    if ffmpeg_cache is .None {
+                        let resolved: Option<str> = try {
+                            .Some(silly.ffmpeg_path()?)
+                        } catch {
+                            e => {
+                                let _ = updates.try_send(Update.EncodeFailed { message: SillyError.message(e) })
+                                .None
+                            },
+                        }
+                        ffmpeg_cache = resolved
+                    }
+                    match ffmpeg_cache {
+                        .Some(ffmpeg) => {
+                            if encoder_cache is .None {
+                                encoder_cache = silly.encoder_listing(ffmpeg)
+                            }
+                            match compress_job(source, target_mb, mode, updates, stopping, ffmpeg, encoder_cache) {
+                                .Done { result } => {
+                                    let _ = updates.try_send(Update.EncodeDone { result })
+                                },
+                                .Failed { message } => {
+                                    let _ = updates.try_send(Update.EncodeFailed { message })
+                                },
+                                .Cancelled => {
+                                    let _ = updates.try_send(Update.CompressCancelled)
+                                },
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+            },
+        }
+    }
+}
+
+pub fn probe_job_with(
+    path: str,
+    program: str,
+    stopping: std.sync.Atomic<bool>,
+) -> std.Result<(ProbeResult, u64), SillyError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cmd: std.sys.Command = silly.make_command(program, silly.probe_args(path))
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        })?)
+    } catch {
+        e => .Err(e),
+    }
+    let child: std.sys.IoChild = match spawned {
+        .Ok(c) => c,
+        .Err(e) => return .Err(SillyError.ProbeFailed { detail: "Couldn't start ffprobe: ${e.kind.message()}." }),
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let timer: std.time.Timer = std.time.Timer.start()
+    let running: bool = true
+    while running {
+        if stopping.load(.Relaxed) {
+            child.abort()
+            return .Err(SillyError.ProbeFailed { detail: "Cancelled." })
+        }
+        if timer.elapsed_ms() > 15_000u64 {
+            child.abort()
+            return .Err(SillyError.ProbeFailed { detail: "ffprobe timed out." })
+        }
+        let step: std.Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stdout_within(mut buf, 100_000_000u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(n) => {
+                if n == 0u64 {
+                    running = false
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is .TimedOut) {
+                    child.abort()
+                    return .Err(SillyError.ProbeFailed { detail: "Couldn't read ffprobe output: ${e.kind.message()}." })
+                }
+            },
+        }
+    }
+
+    let closed: std.Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(child.close()?)
+    } catch {
+        e => .Err(e),
+    }
+    let out: std.sys.Output = match closed {
+        .Ok(o) => o,
+        .Err(e) => return .Err(SillyError.ProbeFailed { detail: "ffprobe failed: ${e.kind.message()}." }),
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => {},
+        .Code { code } => return .Err(SillyError.ProbeFailed { detail: "ffprobe exited with status ${code}." }),
+        .Signal { number } => return .Err(SillyError.ProbeFailed { detail: "ffprobe was stopped by signal ${number}." }),
+        .Unknown => return .Err(SillyError.ProbeFailed { detail: "ffprobe stopped unexpectedly." }),
+    }
+    let text: str = std.text.from_utf8_lossy(buf.view_of())
+    let probe: ProbeResult = try {
+        silly.parse_probe_json(text)?
+    } catch {
+        e => return .Err(e),
+    }
+    match silly.try_file_size(path) {
+        .Some(size_bytes) => .Ok((probe, size_bytes)),
+        .None => .Err(SillyError.ProbeFailed { detail: "Couldn't read the file size." }),
+    }
+}
+
+fn reduction_percent(original_bytes: u64, actual_bytes: u64) -> f64 {
+    if original_bytes == 0u64 {
+        0.0
+    } else {
+        (1.0 - megabytes(actual_bytes) / megabytes(original_bytes)) * 100.0
+    }
+}
+
+fn find_newline(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 10u8 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn send_progress(updates: std.sync.Channel<Update>, fraction: f64) {
+    let _ = updates.try_send(Update.Progress { fraction })
+}
+
+/// Run one ffmpeg invocation, streaming `-progress pipe:1` lines into Update
+/// messages, honoring the stop flag between reads, and consuming the child on
+/// every path.
+fn run_ffmpeg(
+    ffmpeg: str,
+    args: Vec<str>,
+    duration_s: f64,
+    base: f64,
+    span: f64,
+    updates: std.sync.Channel<Update>,
+    stopping: std.sync.Atomic<bool>,
+) -> AttemptOutcome needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(ffmpeg)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        })?)
+    } catch {
+        e => .Err(e),
+    }
+    let child: std.sys.IoChild = match spawned {
+        .Ok(c) => c,
+        .Err(e) => return .Failed { detail: "Couldn't start ffmpeg: ${e.kind.message()}." },
+    }
+
+    let pending: str = ""
+    let sent_any: bool = false
+    let last_sent: f64 = base
+    let stream_error: Option<std.sys.IoError> = try {
+        let running: bool = true
+        while running {
+            if stopping.load(.Relaxed) {
+                break
+            }
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+            let read_result: std.Result<u64, std.sys.IoError> = try {
+                .Ok(child.read_stdout_within(mut chunk, 100_000_000u64)?)
+            } catch {
+                e => .Err(e),
+            }
+            match read_result {
+                .Ok(count) => {
+                    if count == 0u64 {
+                        running = false
+                    } else {
+                        let piece: str = chunk.to_str() ?? ""
+                        if piece.len() > 0u64 {
+                            pending.push(piece)
+                            loop {
+                                match find_newline(pending) {
+                                    .Some(ix) => {
+                                        let line: str = pending[0..ix].clone()
+                                        let tail: str = pending[ix + 1u64..pending.len()].clone()
+                                        pending = tail
+                                        if progress_fraction(line, duration_s) is .Some(raw) {
+                                            let fraction: f64 = scaled_fraction(raw, base, span)
+                                            if !sent_any || fraction >= last_sent + 0.002 {
+                                                sent_any = true
+                                                last_sent = fraction
+                                                send_progress(updates, fraction)
+                                            }
+                                        }
+                                    },
+                                    .None => break,
+                                }
+                            }
+                        }
+                    }
+                },
+                .Err(e) => {
+                    if e.kind is .TimedOut {
+                        // No progress within the slice; loop re-checks stopping.
+                    } else {
+                        fail e
+                    }
+                },
+            }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if stopping.load(.Relaxed) {
+        child.abort()
+        return .Cancelled
+    }
+    if stream_error is .Some(err) {
+        child.abort()
+        return .Failed { detail: "Couldn't read encoder output: ${err.kind.message()}." }
+    }
+    if pending.len() > 0u64 {
+        if progress_fraction(pending, duration_s) is .Some(raw) {
+            let fraction: f64 = scaled_fraction(raw, base, span)
+            if !sent_any || fraction >= last_sent + 0.002 {
+                send_progress(updates, fraction)
+            }
+        }
+    }
+
+    let closed: std.Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(child.close()?)
+    } catch {
+        e => .Err(e),
+    }
+    match closed {
+        .Err(e) => .Failed { detail: "ffmpeg failed: ${e.kind.message()}." },
+        .Ok(out) => match out.status {
+            .Code { code } if code == 0u8 => {
+                send_progress(updates, scaled_fraction(1.0, base, span))
+                .Finished
+            },
+            .Code { code } => .Failed { detail: "ffmpeg exited with status ${code}." },
+            .Signal { number } => .Failed { detail: "ffmpeg was stopped by signal ${number}." },
+            .Unknown => .Failed { detail: "ffmpeg stopped unexpectedly." },
+        },
+    }
+}
+
+fn remove_output(path: str) needs { std.sys.Fs } {
+    let _: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Temporary sibling that ends in `.mp4` so ffmpeg picks the MP4 muxer. The
+/// final name is only touched once an attempt fits the target.
+fn work_output_path(output: str) -> str {
+    "${output}.silly-tmp.mp4"
+}
+
+/// Move the finished temporary file onto its final name. POSIX rename replaces
+/// atomically; Windows refuses an existing destination, so retry without it.
+fn promote_output(work: str, output: str) -> bool needs { std.sys.Fs } {
+    let first: bool = try {
+        std.sys.Fs.rename(work, output)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if first {
+        return true
+    }
+    let _ = try {
+        std.sys.Fs.remove(output)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    try {
+        std.sys.Fs.rename(work, output)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn compress_job(
+    source: SourceSpec,
+    target_mb: f64,
+    mode: QualityMode,
+    updates: std.sync.Channel<Update>,
+    stopping: std.sync.Atomic<bool>,
+    ffmpeg: str,
+    listing: Option<str>,
+) -> JobOutcome needs { std.sys.Process, std.sys.Fs } {
+    if source.duration_s <= 0.0 {
+        return .Failed { message: SillyError.message(.EncodeFailed { detail: "Unknown duration." }) }
+    }
+    let target_bytes: u64 = std.f64.max(0.0, target_mb * 1_000_000.0).to_u64()
+    let output: str = silly.output_path(source.path, target_mb, mode)
+    let work_output: str = work_output_path(output)
+    remove_output(work_output)
+    let (encoder, libx264_missing): (FastEncoder, bool) = match listing {
+        .Some(l) => (pick_fast_encoder(host_os(), l), !has_libx264(l)),
+        .None => (.LibX264Fast, false),
+    }
+    if (mode is .Quality || encoder is .LibX264Fast) && libx264_missing {
+        return .Failed {
+            message: SillyError.message(.EncodeFailed {
+                detail: "This ffmpeg build is missing the libx264 encoder.",
+            }),
+        }
+    }
+    let max_attempts: u64 = max_attempts()
+    let plan: Plan = plan(source, target_mb, mode)
+
+    for attempt in 0u64..max_attempts {
+        if stopping.load(.Relaxed) {
+            return .Cancelled
+        }
+        let status: str = match mode {
+            .Fast => "Encoding quickly…",
+            .Quality => "Encoding in quality mode…",
+        }
+        let _ = updates.try_send(Update.EncodeStarted { attempt: attempt.to_u32(), status })
+        let _ = updates.try_send(Update.Progress { fraction: 0.0 })
+
+        let pass_base: str = pass_log_base(work_output)
+        let outcome: AttemptOutcome = match mode {
+            .Fast => {
+                let args: Vec<str> = fast_args(source.path, work_output, source, plan, encoder)
+                let first: AttemptOutcome = run_ffmpeg(ffmpeg, args, source.duration_s, 0.0, 1.0, updates, stopping)
+                match first {
+                    .Failed { detail } => {
+                        let cant_start: bool = detail.contains("Couldn't start ffmpeg")
+                        if encoder is .LibX264Fast || cant_start {
+                            .Failed { detail }
+                        } else if libx264_missing {
+                            .Failed { detail: "${detail} (libx264 fallback unavailable)" }
+                        } else {
+                            // Hardware encoders can be listed but fail to open at runtime
+                            // (e.g. Media Foundation without the H.264 MFT): fall back once.
+                            encoder = .LibX264Fast
+                            let _ = updates.try_send(Update.EncodeStarted {
+                                attempt: attempt.to_u32(),
+                                status: "Hardware encoder unavailable, using x264…",
+                            })
+                            let _ = updates.try_send(Update.Progress { fraction: 0.0 })
+                            let fallback_args: Vec<str> = fast_args(source.path, work_output, source, plan, encoder)
+                            run_ffmpeg(ffmpeg, fallback_args, source.duration_s, 0.0, 1.0, updates, stopping)
+                        }
+                    },
+                    other => other,
+                }
+            },
+            .Quality => {
+                let pass_one: Vec<str> = pass1_args(source.path, pass_base, source, plan)
+                let first: AttemptOutcome = run_ffmpeg(ffmpeg, pass_one, source.duration_s, 0.0, 0.2, updates, stopping)
+                match first {
+                    .Finished => {
+                        let pass_two: Vec<str> = pass2_args(source.path, work_output, pass_base, source, plan)
+                        run_ffmpeg(ffmpeg, pass_two, source.duration_s, 0.2, 0.8, updates, stopping)
+                    },
+                    other => other,
+                }
+            },
+        }
+        match outcome {
+            .Cancelled => {
+                if mode is .Quality {
+                    remove_pass_logs(pass_base)
+                }
+                remove_output(work_output)
+                return .Cancelled
+            },
+            .Failed { detail } => {
+                if mode is .Quality {
+                    remove_pass_logs(pass_base)
+                }
+                remove_output(work_output)
+                return .Failed { message: SillyError.message(.EncodeFailed { detail }) }
+            },
+            .Finished => {},
+        }
+
+        let actual_opt: Option<u64> = silly.try_file_size(work_output)
+        if mode is .Quality {
+            remove_pass_logs(pass_base)
+        }
+        let actual: u64 = match actual_opt {
+            .Some(n) => n,
+            .None => {
+                remove_output(work_output)
+                return .Failed {
+                    message: SillyError.message(.EncodeFailed {
+                        detail: "Couldn't read the encoded file size.",
+                    }),
+                }
+            },
+        }
+        if actual <= target_bytes {
+            if !promote_output(work_output, output) {
+                remove_output(work_output)
+                return .Failed {
+                    message: SillyError.message(.EncodeFailed {
+                        detail: "Couldn't move the encoded file into place.",
+                    }),
+                }
+            }
+            return .Done {
+                result: CompressResult {
+                    path: output,
+                    size_bytes: actual,
+                    reduction: reduction_percent(source.size_bytes, actual),
+                    plan,
+                },
+            }
+        }
+        if attempt + 1u64 >= max_attempts {
+            remove_output(work_output)
+            return .Failed {
+                message: SillyError.message(.TooLarge {
+                    detail: "The final file was ${format_mb(megabytes(actual))}.",
+                }),
+            }
+        }
+        match next_attempt(plan, target_bytes, actual) {
+            .Some(next) => plan = next,
+            .None => {
+                remove_output(work_output)
+                return .Failed {
+                    message: SillyError.message(.TooLarge {
+                        detail: "The final file was ${format_mb(megabytes(actual))}.",
+                    }),
+                }
+            },
+        }
+    }
+    .Failed { message: SillyError.message(.EncodeFailed { detail: "The encoder stopped early." }) }
+}
