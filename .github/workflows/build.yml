@@ -19,6 +19,8 @@ jobs:
     name: Linux x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      BLOOD_CC: /usr/local/bin/clang
     steps:
       - uses: actions/checkout@v4
 
@@ -41,9 +43,22 @@ jobs:
             sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-23 lld-23 libclang-rt-23-dev
-          sudo ln -sf /usr/bin/clang-23 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-23 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/ld.lld-23 /usr/local/bin/ld.lld
+          # pkg/ui on Linux uses GNU inline asm for its .deplibs section; Blood
+          # passes -fno-gnu-inline-asm by default, so strip those flags for C builds.
+          sudo tee /usr/local/bin/clang >/dev/null <<'WRAPPER'
+          #!/usr/bin/env bash
+          args=()
+          for a in "$@"; do
+            case "$a" in
+              -fno-gnu-inline-asm|-fno-asm-blocks|-fno-autolink) ;;
+              *) args+=("$a") ;;
+            esac
+          done
+          exec /usr/bin/clang-23 "${args[@]}"
+          WRAPPER
+          sudo chmod 755 /usr/local/bin/clang
           clang --version
 
       - name: Install wgpu-native v29
