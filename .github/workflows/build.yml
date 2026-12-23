@@ -93,12 +93,13 @@ jobs:
         run: blood check
 
       - name: Test
+        id: test
         run: |
           set -o pipefail
           blood test 2>&1 | tee test-output.log
 
       - name: Annotate test failure
-        if: failure()
+        if: failure() && steps.test.outcome == 'failure'
         run: |
           if [ -f test-output.log ]; then
             msg="$(sed -e 's/%/%25/g' -e 's/\r//g' test-output.log | tail -n 120 | awk '{printf "%s%%0A", $0}')"
@@ -106,8 +107,6 @@ jobs:
           fi
 
       - name: Build
-        env:
-          BLOOD_CC: clang-23
         run: ./build.sh --out SillyCompress
 
       - name: Package
