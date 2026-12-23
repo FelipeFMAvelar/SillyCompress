@@ -78,7 +78,17 @@ jobs:
         run: blood check
 
       - name: Test
-        run: blood test
+        run: |
+          set -o pipefail
+          blood test 2>&1 | tee test-output.log
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-test-log
+          path: test-output.log
+          if-no-files-found: ignore
 
       - name: Build
         env:
@@ -117,7 +127,17 @@ jobs:
         run: blood check
 
       - name: Test
-        run: blood test
+        run: |
+          set -o pipefail
+          blood test 2>&1 | tee test-output.log
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-test-log
+          path: test-output.log
+          if-no-files-found: ignore
 
       - name: Build app bundle
         run: ./build.sh --out SillyCompress
